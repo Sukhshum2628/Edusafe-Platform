@@ -1,126 +1,87 @@
-# EduSafe - Disaster Preparedness Platform
+# EduSafe - AI-Powered Disaster Preparedness Platform 🛡️
 
-EduSafe is a comprehensive platform designed to help educational institutions manage disaster preparedness. It provides tools for creating educational content, designing and running virtual drills, and monitoring real-time disaster information.
+EduSafe is a high-impact, full-stack safety platform designed for schools and institutions. It combines **AI Vision (Gemini 2.5 Flash)**, **Real-time IoT-style monitoring**, and **Mobile Physics Sensors** to create a robust environment for life-saving disaster drills.
 
-This repository contains the Node.js backend and the React-based admin dashboard frontend.
-
----
-
-## Tech Stack
-
-**Backend:**
-- Node.js, Express.js
-- MongoDB with Mongoose
-- JSON Web Tokens (JWT) for Authentication
-- Key libraries: `bcryptjs`, `cors`, `dotenv`, `helmet`, `express-rate-limit`
-
-**Frontend (Admin Dashboard):**
-- React, Vite, TypeScript
-- Tailwind CSS
-- React Router for routing
-- TanStack Query (React Query) for data fetching and state management
-- Key libraries: `axios`, `leaflet`, `react-leaflet`, `react-countup`, `aos`
+## 🚀 Live Demo
+- **Web Admin:** [https://edusafe-613b7.web.app](https://edusafe-613b7.web.app)
+  - *Recruiter Note: Utilize the **"Enter as Guest"** button on the login page for instant read-only access.*
 
 ---
 
-## Getting Started
-
-### 1. Backend Setup
-
-The backend server is located in the root directory.
-
-1.  **Install Dependencies:**
-    ```bash
-    npm install
-    ```
-
-2.  **Configure Environment:**
-    -   Create a `.env` file in the root directory by copying the `.env.example` file.
-    -   Fill in the required values:
-        -   `MONGO_URI`: Your MongoDB connection string.
-        -   `JWT_SECRET`: A long, random string for signing tokens.
-        -   `ADMIN_SETUP_KEY`: A secret key required to register the first admin user.
-
-3.  **Run the Server:**
-    ```bash
-    npm run dev
-    ```
-    The backend will be running at `http://localhost:5000`.
-
-### 2. Frontend Setup
-
-The admin dashboard is located in the `/admin-dashboard` directory.
-
-1.  **Navigate to the directory:**
-    ```bash
-    cd admin-dashboard
-    ```
-
-2.  **Install Dependencies:**
-    ```bash
-    npm install
-    ```
-
-3.  **Run the Development Server:**
-    ```bash
-    npm run dev
-    ```
-    The frontend will be running at `http://localhost:5173` (or another port if 5173 is in use).
+## 🏗️ Architecture
+The platform is built as a synchronized ecosystem:
+1.  **Backend (Node.js/Express):** High-concurrency API with Socket.IO for real-time emergency overlays and a physics-based verification engine.
+2.  **Mobile App (React Native/Expo):** A sensor-heavy companion that uses GPS, Accelerometers, and AI Vision to verify student safety during drills.
+3.  **Admin Dashboard (React/Vite/TS):** A command center for real-time drill monitoring, AI-assisted drill generation, and global risk analysis.
 
 ---
 
-## Features Implemented
+## ✨ Key Features
 
-### Backend
+### 1. AI-Powered Verification 🤖
+- **AI Vision (Gemini 2.5 Flash):** Integrated task-scoped verification. Students must photograph specific safety objects (e.g., Fire Extinguishers) which are analyzed by AI to confirm successful drill steps.
+- **AI Drill Generator:** Admin-facing tool that generates comprehensive, context-aware drill steps based on specific hazard types and school configurations.
 
--   **Authentication:** JWT-based authentication for students and admins. Secure admin registration using a setup key.
--   **Content Management (CRUD):** Full Create, Read, Update, and Delete functionality for Modules and Quizzes.
--   **Drill Management (CRUD):** Full Create, Read, Update, and Delete functionality for Drill Templates, including a complex step-based editor logic.
--   **Drill History:** Endpoints to track and retrieve drill runs and their associated event timelines.
--   **Geofencing:** Endpoints for creating and listing geofenced zones (e.g., muster points).
--   **Statistics & Feeds:**
-    -   An endpoint to provide aggregate statistics for the dashboard (`/api/admin/stats`).
-    -   A public-facing endpoint for a simulated live disaster feed (`/api/disasters/live`).
--   **Contact Form:** An endpoint to receive and store messages from the "Contact Us" form.
+### 2. Physics-Based Safety Verification 📐
+A custom server-side engine evaluates mobile sensor data to prevent drill falsification:
+- **Motion Verification:** Uses G-force data (Accelerometer) to confirm "Drop, Cover, and Hold on" actions.
+- **Displacement Logic:** Uses GPS speed and timestamps to ensure students actually evacuated rather than staying stationary.
+- **Stillness Check:** Verifies students remain safe during post-impact phases.
 
-### Admin Dashboard (Frontend)
+### 3. Real-Time Emergency Mode 🚨
+- **Socket.IO Integration:** Admins can trigger a "Global Emergency" that instantly locks student apps with a high-vibration alert, forced alarm audio, and safe-zone guidance.
+- **Geofence Safe Zones:** Visual navigation (Leaflet/OSM) guides users to the nearest validated Muster Point.
 
--   **Complete UI/UX Redesign:** The entire dashboard has been redesigned based on a professional template, featuring a new color scheme, modern typography, and a top navigation bar layout.
--   **Dynamic & Interactive UI:**
-    -   **Animated Stats:** The dashboard homepage features animated counters for key metrics.
-    -   **Scroll Animations:** Content cards and titles gracefully fade in on scroll.
--   **Authentication:** A full login flow that connects to the backend and manages the user's session. All pages are protected.
--   **Content Management:**
-    -   Pages to list, create, edit, and delete Modules.
-    -   Pages to list, create, edit, and delete Quizzes.
-    -   Functionality to link a Quiz to a Module.
--   **Drill Simulation Management:**
-    -   A page to list all Drill Templates.
-    -   A powerful Drill Editor to create and modify drills with multiple, re-orderable steps of different types ('info', 'question').
-    -   A page to view the history of all drill runs.
-    -   A detail page to view the specific event timeline of a single drill run.
--   **Embedded Interactive Map:** The dashboard homepage features an interactive map that displays:
-    -   Admin-created geofenced zones (e.g., muster points).
-    -   A "real-time" (simulated) feed of disaster events.
--   **Auxiliary Pages:** Includes fully styled "About Us" and "Contact Us" pages.
+### 4. Interactive Monitoring 🌍
+- **Premium Global Risk Map:** Displays real-time disaster data (Earthquakes, Floods, Wildfires) using a professional "Voyager" map theme.
+- **Live Drill Monitor:** Watch students move toward safe zones in real-time during active simulations.
 
 ---
 
-## Key API Endpoints
+## 🛠️ Tech Stack
 
--   `POST /api/auth/register`
--   `POST /api/auth/login`
--   `POST /api/contact`
--   `GET /api/disasters/live`
+### Backend & AI
+- Node.js, Express, MongoDB (Mongoose)
+- **AI:** Google Gemini 2.5 Flash API
+- **Real-time:** Socket.IO, RTDB (Firebase)
+- **Security:** JWT, Bcrypt, Helmet, Express-Rate-Limit
 
-**Admin Endpoints (require Auth):**
--   `GET /api/admin/stats`
--   `GET, POST /api/admin/modules`
--   `GET, PUT, DELETE /api/admin/modules/:id`
--   `GET, POST /api/admin/quizzes`
--   `GET, PUT, DELETE /api/admin/quizzes/:id`
--   `GET, POST /api/admin/drills`
--   `GET, PUT, DELETE /api/admin/drills/:id`
--   `GET /api/admin/drill-runs`
--   `GET /api/admin/drill-runs/:runId`
--   `GET, POST /api/admin/zones`
+### Mobile App
+- React Native (Expo SDK 54)
+- **Sensors:** Accelerometer, GPS (Expo Location), CameraView
+- **Maps:** Leaflet via WebView (Keyless & Key-agnostic)
+- **Navigation:** React Navigation v7
+
+### Admin Dashboard
+- React 19, Vite, TypeScript
+- **Styling:** Tailwind CSS, Framer Motion (Animations)
+- **Maps:** Leaflet, OpenStreetMap (Premium Voyager Theme)
+- **Charts:** Lucide-React, React-CountUp
+
+---
+
+## 💻 Installation
+
+### 1. Backend & Web
+```bash
+# Clone the repository
+git clone https://github.com/YourUsername/EduSafe-Platform.git
+cd EduSafe-Platform
+
+# Install root & admin dependencies
+npm run install:all
+
+# Run development suite (Backend + Admin)
+npm run start:all
+```
+
+### 2. Mobile App
+```bash
+cd edusafe-app
+npx expo start
+```
+
+---
+
+## 📄 License & Development
+Developed in 2026. This project is optimized for high-reliability environments and demonstrates expertise in AI integration, mobile sensor logic, and real-time dashboarding.

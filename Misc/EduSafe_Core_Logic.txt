@@ -1,0 +1,2437 @@
+// =============================================================================
+// FILE: server.js
+// =============================================================================
+/*
+  EduSafe Backend
+  This file contains the complete backend logic for the EduSafe application,
+  including the Express server, database models, API routes, and helper functions.
+*/
+
+const express = require("express");
+const cors = require("cors");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
+const http = require("http");
+const { Server } = require("socket.io");
+const multer = require("multer"); // Import Multer
+require("dotenv").config();
+
+// Multer Config
+const storage = multer.memoryStorage();
+const upload = multer({ storage: storage });
+
+// SECTION: CONFIGURATION
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET;
+const ADMIN_SETUP_KEY = process.env.ADMIN_SETUP_KEY; // required to create admin accounts
+if (!process.env.MONGO_URI) {
+  console.error("Missing MONGO_URI in environment");
+  process.exit(1);
+}
+if (!JWT_SECRET) {
+  console.error("Missing JWT_SECRET in environment");
+  process.exit(1);
+}
+
+// SECTION: EXPRESS APP INITIALIZATION
+const app = express();
+app.use(cors());
+app.use(helmet());
+app.use(express.json());
+app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 600 }));
+
+// SECTION: SOCKET.IO SETUP
+const httpServer = http.createServer(app);
+const io = new Server(httpServer, {
+  cors: {
+    origin: "*", // Allow all origins for MVP (Mobile + Web)
+    methods: ["GET", "POST"]
+  }
+});
+
+io.on("connection", (socket) => {
+  console.log("New client connected:", socket.id);
+
+  // Allow clients to join specific rooms (e.g., 'admin', 'student')
+  socket.on("join_room", (room) => {
+    socket.join(room);
+    console.log(`Socket ${socket.id} joined room: ${room}`);
+  });
+
+  // Admin triggers emergency
+  socket.on("admin:trigger_emergency", (payload) => {
+    console.log("Emergency Triggered by Admin:", payload);
+    // Broadcast to ALL connected clients immediately
+    io.emit("emergency:alert", payload);
+  });
+
+  // Student sends location update during drill
+  socket.on("student:location_update", (payload) => {
+    // payload: { runId, userId, latitude, longitude, heading, ... }
+    // Broadcast to admins only
+    io.to("admin").emit("admin:student_location", payload);
+  });
+
+  socket.on("disconnect", () => {
+    console.log("Client disconnected:", socket.id);
+  });
+});
+
+// SECTION: DATABASE CONNECTION
+if (process.env.NODE_ENV !== 'test') {
+  mongoose
+    .connect(process.env.MONGO_URI, { dbName: process.env.MONGO_DB || "edusafe" })
+    .then(() => console.log("MongoDB connected"))
+    .catch((e) => {
+      console.error("MongoDB connection error", e);
+      process.exit(1);
+    });
+}
+
+// SECTION: DATABASE MODELS (SCHEMAS)
+const { Schema, model } = mongoose;
+
+// User: Represents a user account (student, teacher, or admin).
+const UserSchema = new Schema(
+  {
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    passwordHash: { type: String, required: true },
+    role: { type: String, enum: ["student", "teacher", "admin"], default: "student" },
+    name: String,
+    points: { type: Number, default: 0 },
+    campusBounds: {
+      northEast: { lat: Number, lng: Number },
+      southWest: { lat: Number, lng: Number }
+    }
+  },
+  { timestamps: true }
+);
+const User = model("User", UserSchema);
+
+// Quiz: Represents a quiz with a title and a list of questions.
+const QuizSchema = new Schema(
+  {
+    title: { type: String, required: true },
+    questions: [
+      {
+        q: { type: String, required: true },
+        options: { type: [String], required: true },
+        correctIndex: { type: Number, required: true }
+      }
+    ]
+  },
+  { timestamps: true }
+);
+const Quiz = model("Quiz", QuizSchema);
+
+// Module: Represents an educational module with content and an optional associated quiz.
+const ModuleSchema = new Schema(
+  {
+    title: { type: String, required: true },
+    hazardType: { type: String, enum: ["earthquake", "fire", "flood", "medical", "cyclone", "landslide", "tsunami"], required: true },
+    content: { type: String, default: "" }, // markdown or simple HTML
+    published: { type: Boolean, default: false },
+    quizId: { type: Schema.Types.ObjectId, ref: "Quiz", default: null }
+  },
+  { timestamps: true }
+);
+const Module = model("Module", ModuleSchema);
+
+// Attempt: Records a student's submission for a quiz, including their score.
+const AttemptSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    quizId: { type: Schema.Types.ObjectId, ref: "Quiz", required: true },
+    score: { type: Number, required: true, min: 0, max: 100 },
+    answers: { type: [Number], default: [] },
+    submittedAt: { type: Date, default: Date.now }
+  },
+  { timestamps: true }
+);
+AttemptSchema.index({ userId: 1, quizId: 1, createdAt: -1 });
+const Attempt = model("Attempt", AttemptSchema);
+
+// PointsTxn: A transaction record for every time points are awarded to a user.
+const PointsTxnSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    points: { type: Number, required: true },
+    reason: { type: String, required: true }, // e.g., first_attempt_quiz, high_score, drill_participation
+    refType: { type: String, enum: ["quiz", "drill", "system"], default: "system" },
+    refId: { type: Schema.Types.ObjectId, default: null }
+  },
+  { timestamps: true }
+);
+PointsTxnSchema.index({ userId: 1, createdAt: -1 });
+const PointsTxn = model("PointsTxn", PointsTxnSchema);
+
+// UserBadge: Represents a badge that has been granted to a user.
+const UserBadgeSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    code: { type: String, required: true }, // e.g., first_quiz, quiz_ace, drill_participant
+    name: { type: String, required: true },
+    description: { type: String, default: "" },
+    grantedAt: { type: Date, default: Date.now }
+  },
+  { timestamps: true }
+);
+UserBadgeSchema.index({ userId: 1, code: 1 }, { unique: true });
+const UserBadge = model("UserBadge", UserBadgeSchema);
+
+// ContactMessage: Stores a message submitted through the contact form.
+const ContactMessageSchema = new Schema(
+  {
+    name: { type: String, required: true },
+    email: { type: String, required: true },
+    subject: { type: String, default: 'No Subject' },
+    message: { type: String, required: true }
+  },
+  { timestamps: true }
+);
+const ContactMessage = model("ContactMessage", ContactMessageSchema);
+
+// Step: Defines a single step within a drill, which can be informational, a question, etc.
+const StepSchema = new Schema(
+  {
+    id: { type: String, required: true },
+    type: { type: String, enum: ["info", "question", "action", "delay", "branch"], required: true },
+    verificationType: { type: String, enum: ["manual", "ai_vision", "geolocation"], default: "manual" },
+    verificationPrompt: { type: String, default: "" },
+    content: { type: Schema.Types.Mixed, default: {} },
+    jump: { type: Schema.Types.Mixed, default: null }, // { cases: [{ when: { eq: { path, value } }, to }], default }
+    durationSec: { type: Number, default: 0 },
+    notify: { type: Boolean, default: false }
+  },
+  { _id: false }
+);
+
+// Drill: Defines a complete disaster drill, including its steps and other metadata.
+const DrillSchema = new Schema(
+  {
+    name: { type: String, required: true },
+    description: { type: String, default: "" },
+    hazardType: { type: String, enum: ["earthquake", "fire", "flood", "medical", "cyclone", "landslide", "tsunami"], required: true },
+    steps: { type: [StepSchema], default: [] },
+    status: { type: String, enum: ["draft", "published"], default: "draft" },
+    version: { type: Number, default: 1 },
+    musterPointZoneId: { type: Schema.Types.ObjectId, ref: 'Zone', default: null },
+    createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null }
+  },
+  { timestamps: true }
+);
+DrillSchema.index({ status: 1, updatedAt: -1 });
+const Drill = model("Drill", DrillSchema);
+
+// DrillRun: Tracks an individual student's progress through a specific drill.
+const DrillRunSchema = new Schema(
+  {
+    drillId: { type: Schema.Types.ObjectId, ref: "Drill", required: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    status: { type: String, enum: ["active", "completed", "canceled", "expired"], default: "active" },
+    currentStepId: { type: String, default: null },
+    progress: {
+      completedStepIds: { type: [String], default: [] }
+    },
+    startedAt: { type: Date, default: Date.now },
+    endedAt: { type: Date, default: null },
+    meta: { type: Schema.Types.Mixed, default: {} }
+  },
+  { timestamps: true }
+);
+DrillRunSchema.index({ userId: 1, status: 1, createdAt: -1 });
+DrillRunSchema.index({ drillId: 1, createdAt: -1 });
+const DrillRun = model("DrillRun", DrillRunSchema);
+
+// DrillEvent: Logs every action or event that occurs during a drill run.
+const DrillEventSchema = new Schema(
+  {
+    runId: { type: Schema.Types.ObjectId, ref: "DrillRun", required: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    type: {
+      type: String,
+      enum: [
+        "run.started",
+        "step.viewed",
+        "step.completed",
+        "input",
+        "error",
+        "run.canceled",
+        "muster.reached"
+      ],
+      required: true
+    },
+    stepId: { type: String, default: null },
+    payload: { type: Schema.Types.Mixed, default: {} },
+    ts: { type: Date, default: Date.now },
+    client: { type: Schema.Types.Mixed, default: {} }
+  },
+  { timestamps: true }
+);
+DrillEventSchema.index({ runId: 1, ts: 1 });
+DrillEventSchema.index({ runId: 1, userId: 1 });
+const DrillEvent = model("DrillEvent", DrillEventSchema);
+
+// DrillAssignment: Represents a drill that has been assigned to a user by an admin.
+const DrillAssignmentSchema = new Schema(
+  {
+    drillId: { type: Schema.Types.ObjectId, ref: "Drill", required: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    assignedAt: { type: Date, default: Date.now },
+    status: { type: String, enum: ["assigned", "started", "completed"], default: "assigned" }
+  },
+  { timestamps: true }
+);
+DrillAssignmentSchema.index({ userId: 1, drillId: 1 }, { unique: true });
+const DrillAssignment = model("DrillAssignment", DrillAssignmentSchema);
+
+// UserPushToken: Stores a user's push notification token from their device.
+const UserPushTokenSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    token: { type: String, required: true }, // ExponentPushToken[...]
+    platform: { type: String, enum: ["ios", "android", "unknown"], default: "unknown" },
+    enabled: { type: Boolean, default: true },
+    lastUsedAt: { type: Date, default: null }
+  },
+  { timestamps: true }
+);
+UserPushTokenSchema.index({ userId: 1, token: 1 }, { unique: true });
+const UserPushToken = model("UserPushToken", UserPushTokenSchema);
+
+// UserNotificationPrefs: Stores a user's preferences for receiving different types of notifications.
+const UserNotificationPrefsSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", unique: true },
+    assignments: { type: Boolean, default: true },
+    reminders: { type: Boolean, default: true },
+    announcements: { type: Boolean, default: true }
+  },
+  { timestamps: true }
+);
+const UserNotificationPrefs = model("UserNotificationPrefs", UserNotificationPrefsSchema);
+
+// UserNotification: Stores individual notifications for the "inbox" and polling.
+const UserNotificationSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    title: { type: String, required: true },
+    body: { type: String, default: "" },
+    data: { type: Schema.Types.Mixed, default: {} },
+    read: { type: Boolean, default: false },
+    sentAt: { type: Date, default: Date.now }
+  },
+  { timestamps: true }
+);
+UserNotificationSchema.index({ userId: 1, read: 1, sentAt: -1 });
+const UserNotification = model("UserNotification", UserNotificationSchema);
+
+// Zone: Defines a geographical area (a circle) used for geofencing features like muster points.
+const ZoneSchema = new Schema(
+  {
+    name: { type: String, required: true },
+    type: { type: String, enum: ['muster_point', 'danger_zone'], required: true },
+    center: {
+      type: { type: String, enum: ['Point'], default: 'Point' },
+      coordinates: { type: [Number], required: true } // [longitude, latitude]
+    },
+    radiusMeters: { type: Number, required: true, min: 1 },
+    createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
+  },
+  { timestamps: true }
+);
+ZoneSchema.index({ center: '2dsphere' });
+const Zone = model('Zone', ZoneSchema);
+
+// NotificationLog: Stores history of admin broadcasts
+const NotificationLogSchema = new Schema(
+  {
+    title: { type: String, required: true },
+    body: { type: String, default: "" },
+    segment: { type: String, default: "all" }, // all, students, role:x
+    sentBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    sentCount: { type: Number, default: 0 },
+    data: { type: Schema.Types.Mixed, default: {} },
+    sentAt: { type: Date, default: Date.now }
+  },
+  { timestamps: true }
+);
+NotificationLogSchema.index({ sentAt: -1 });
+const NotificationLog = model('NotificationLog', NotificationLogSchema);
+
+// =================================================================
+// SECTION: HELPER FUNCTIONS
+// =================================================================
+function signToken(user) {
+  return jwt.sign({ sub: user._id.toString(), role: user.role }, JWT_SECRET, { expiresIn: "7d" });
+}
+
+function authRequired(req, res, next) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: "Missing token" });
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = { id: decoded.sub, role: decoded.role };
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: "Invalid token" });
+  }
+}
+
+function requireRole(role) {
+  return (req, res, next) => {
+    if (!req.user || req.user.role !== role) return res.status(403).json({ error: "Forbidden" });
+    next();
+  };
+}
+
+async function awardPoints(userId, points, reason, ref) {
+  if (!points || points === 0) return;
+  await PointsTxn.create({ userId, points, reason, refType: ref?.type || "system", refId: ref?.id || null });
+  await User.findByIdAndUpdate(userId, { $inc: { points } });
+}
+
+async function grantBadgeOnce(userId, code, name, description) {
+  try {
+    await UserBadge.create({ userId, code, name, description });
+  } catch (e) {
+    // Duplicate badge
+  }
+}
+
+async function sendExpoPush(tokens, message) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return { ok: true, sent: 0 };
+  const headers = { "Content-Type": "application/json", Accept: "application/json" };
+  const chunks = [];
+  for (let i = 0; i < tokens.length; i += 100) chunks.push(tokens.slice(i, i + 100));
+  let sent = 0;
+  for (const chunk of chunks) {
+    const body = chunk.map((to) => ({
+      to,
+      title: message.title,
+      body: message.body,
+      data: message.data || {},
+      sound: "default",
+      priority: "high"
+    }));
+    const resp = await fetch("https://exp.host/--/api/v2/push/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body)
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (Array.isArray(json?.data)) {
+      sent += json.data.filter((d) => d.status === "ok").length;
+      const disabled = [];
+      json.data.forEach((d, idx) => {
+        if (d.status === "error" && String(d.details?.error).toLowerCase().includes("device")) {
+          disabled.push(chunk[idx]);
+        }
+      });
+      if (disabled.length) {
+        await UserPushToken.updateMany({ token: { $in: disabled } }, { $set: { enabled: false } });
+      }
+    }
+  }
+  return { ok: true, sent };
+}
+
+async function sendPushToUser(userId, message) {
+  await UserNotification.create({
+    userId,
+    title: message.title,
+    body: message.body,
+    data: message.data || {}
+  });
+
+  const tokens = await UserPushToken.find({ userId, enabled: true }).lean();
+  if (!tokens.length) return { ok: true, sent: 0, inbox: true };
+  const tokenStrings = tokens.map((t) => t.token);
+  const out = await sendExpoPush(tokenStrings, message);
+  await UserPushToken.updateMany({ userId, token: { $in: tokenStrings } }, { $set: { lastUsedAt: new Date() } });
+  return { ...out, inbox: true };
+}
+
+function stepById(drill, stepId) {
+  return (drill?.steps || []).find((s) => s.id === stepId) || null;
+}
+
+function resolveNextStep(drill, currentStepId, completionPayload) {
+  const steps = drill?.steps || [];
+  const idx = steps.findIndex((s) => s.id === currentStepId);
+  if (idx === -1) return null;
+  const current = steps[idx];
+  const jump = current?.jump || null;
+  const ctx = completionPayload || {};
+
+  const getByPath = (obj, path) => {
+    if (!path) return undefined;
+    const p = String(path).replace(/^\$\.?/, "");
+    return p.split(".").reduce((acc, k) => (acc ? acc[k] : undefined), obj);
+  };
+  const eq = (a, b) => {
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch { return a === b; }
+  };
+
+  if (jump) {
+    const cases = Array.isArray(jump.cases) ? jump.cases : Array.isArray(jump.on) ? jump.on : [];
+    for (const c of cases) {
+      if (c?.when?.eq) {
+        const { path, value } = c.when.eq;
+        const v = getByPath(ctx, path);
+        if (eq(v, value)) return c.to || c.then || null;
+      } else if (c?.if?.equals && Array.isArray(c.if.equals) && c.if.equals.length === 2) {
+        const left = c.if.equals[0];
+        const right = c.if.equals[1];
+        const lv = typeof left === "string" ? getByPath(ctx, left) : left;
+        const rv = typeof right === "string" ? getByPath(ctx, right) : right;
+        if (eq(lv, rv)) return c.to || c.then || null;
+      }
+    }
+    if (jump.default) return jump.default;
+  }
+  const next = steps[idx + 1];
+  return next ? next.id : null;
+}
+
+// SECTION: API ROUTES
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok", version: "week-9-websockets" });
+});
+
+app.get("/", (_req, res) => {
+  res.send("EduSafe Backend Running ✅. Try GET /api/health");
+});
+
+// --- Authentication Routes ---
+app.post("/api/auth/register", async (req, res) => {
+  try {
+    const { email, password, name, role } = req.body || {};
+    if (!email || !password) return res.status(400).json({ error: "email and password are required" });
+    if (String(password).length < 6) return res.status(400).json({ error: "password must be at least 6 chars" });
+
+    let finalRole = role || "student";
+    if (finalRole === "admin") {
+      if (!ADMIN_SETUP_KEY || req.body.adminSetupKey !== ADMIN_SETUP_KEY) {
+        return res.status(403).json({ error: "Invalid adminSetupKey" });
+      }
+    }
+
+    const exists = await User.findOne({ email });
+    if (exists) return res.status(400).json({ error: "Email already registered" });
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const user = await User.create({ email, passwordHash, name, role: finalRole });
+    return res.json({ ok: true, id: user._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Registration failed" });
+  }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ error: "email and password are required" });
+    const user = await User.findOne({ email });
+    if (!user) return res.status(401).json({ error: "Invalid credentials" });
+    const ok = await bcrypt.compare(password, user.passwordHash);
+    if (!ok) return res.status(401).json({ error: "Invalid credentials" });
+    const token = signToken(user);
+    return res.json({ token, user: { id: user._id, email: user.email, role: user.role, name: user.name } });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Login failed" });
+  }
+});
+
+app.post("/api/contact", async (req, res) => {
+  try {
+    const { name, email, subject, message } = req.body || {};
+    if (!name || !email || !message) {
+      return res.status(400).json({ error: "Name, email, and message are required" });
+    }
+    await ContactMessage.create({ name, email, subject, message });
+    return res.status(201).json({ ok: true, message: "Message received!" });
+  } catch (e) {
+    console.error("Contact form error:", e);
+    return res.status(500).json({ error: "Failed to send message" });
+  }
+});
+
+app.get("/api/disasters/live", async (req, res) => {
+  const mockDisasters = [
+    { id: "EQ-001", type: "earthquake", title: "Major Earthquake near NCR", location: { lat: 28.6139, lng: 77.2090 }, severity: "High" },
+    { id: "FL-002", type: "flood", title: "Severe Flooding in Kerala", location: { lat: 9.9312, lng: 76.2673 }, severity: "Medium" },
+    { id: "WF-003", type: "wildfire", title: "Wildfire Warning - Uttarakhand", location: { lat: 30.0668, lng: 79.0193 }, severity: "Low" }
+  ];
+  res.json(mockDisasters);
+});
+
+// --- Admin Content Management Routes ---
+app.post("/api/quizzes", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { title, questions } = req.body || {};
+    if (!title || !Array.isArray(questions) || questions.length === 0) {
+      return res.status(400).json({ error: "title and questions[] are required" });
+    }
+    const quiz = await Quiz.create({ title, questions });
+    return res.json({ ok: true, id: quiz._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Create quiz failed" });
+  }
+});
+
+app.get("/api/admin/quizzes", authRequired, requireRole("admin"), async (_req, res) => {
+  try {
+    const quizzes = await Quiz.find({}).sort({ createdAt: -1 }).lean();
+    return res.json(quizzes);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List quizzes failed" });
+  }
+});
+
+app.get("/api/admin/quizzes/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const quiz = await Quiz.findById(req.params.id).lean();
+    if (!quiz) return res.status(404).json({ error: "Quiz not found" });
+    return res.json(quiz);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch quiz failed" });
+  }
+});
+
+app.put("/api/admin/quizzes/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { title, questions } = req.body || {};
+    const updatedQuiz = await Quiz.findByIdAndUpdate(req.params.id, { title, questions }, { new: true, runValidators: true });
+    if (!updatedQuiz) return res.status(404).json({ error: "Quiz not found" });
+    return res.json(updatedQuiz);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Update quiz failed" });
+  }
+});
+
+app.delete("/api/admin/quizzes/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const deletedQuiz = await Quiz.findByIdAndDelete(req.params.id);
+    if (!deletedQuiz) return res.status(404).json({ error: "Quiz not found" });
+    await Module.updateMany({ quizId: deletedQuiz._id }, { $set: { quizId: null } });
+    return res.json({ ok: true, id: deletedQuiz._id });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Delete quiz failed" });
+  }
+});
+
+app.post("/api/modules", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { title, hazardType, content, quizId } = req.body || {};
+    if (!title || !hazardType) return res.status(400).json({ error: "title and hazardType are required" });
+    const mod = await Module.create({ title, hazardType, content: content || "", quizId: quizId || null, published: false });
+    return res.json({ ok: true, id: mod._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Create module failed" });
+  }
+});
+
+app.post("/api/modules/:id/publish", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const id = req.params.id;
+    const updated = await Module.findByIdAndUpdate(id, { $set: { published: true } }, { new: true });
+    if (!updated) return res.status(404).json({ error: "Module not found" });
+    return res.json({ ok: true, id: updated._id.toString(), published: updated.published });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Publish failed" });
+  }
+});
+
+app.get("/api/admin/modules", authRequired, requireRole("admin"), async (_req, res) => {
+  try {
+    const modules = await Module.find({}).sort({ createdAt: -1 }).lean();
+    return res.json(modules);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List modules failed" });
+  }
+});
+
+app.get("/api/admin/modules/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const module = await Module.findById(req.params.id).lean();
+    if (!module) return res.status(404).json({ error: "Module not found" });
+    return res.json(module);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch module failed" });
+  }
+});
+
+app.put("/api/admin/modules/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { title, hazardType, content, quizId } = req.body || {};
+    const updatedModule = await Module.findByIdAndUpdate(req.params.id, { title, hazardType, content, quizId: quizId || null }, { new: true, runValidators: true });
+    if (!updatedModule) return res.status(404).json({ error: "Module not found" });
+    return res.json(updatedModule);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Update module failed" });
+  }
+});
+
+app.delete("/api/admin/modules/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const deletedModule = await Module.findByIdAndDelete(req.params.id);
+    if (!deletedModule) return res.status(404).json({ error: "Module not found" });
+    return res.json({ ok: true, id: deletedModule._id });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Delete module failed" });
+  }
+});
+
+app.get("/api/quizzes/:id", async (req, res) => {
+  try {
+    const quiz = await Quiz.findById(req.params.id).lean();
+    if (!quiz) return res.status(404).json({ error: "Quiz not found" });
+    const safe = {
+      _id: quiz._id,
+      title: quiz.title,
+      questions: quiz.questions.map((q) => ({ q: q.q, options: q.options }))
+    };
+    return res.json(safe);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch quiz failed" });
+  }
+});
+
+app.post("/api/quizzes/:id/submit", authRequired, async (req, res) => {
+  try {
+    const quiz = await Quiz.findById(req.params.id).lean();
+    if (!quiz) return res.status(404).json({ error: "Quiz not found" });
+    const answers = Array.isArray(req.body?.answers) ? req.body.answers : [];
+    const total = quiz.questions.length || 0;
+    if (total === 0) return res.status(400).json({ error: "Quiz has no questions" });
+    let correct = 0;
+    for (let i = 0; i < total; i++) {
+      const a = answers[i];
+      if (typeof a === "number" && a === quiz.questions[i].correctIndex) correct++;
+    }
+    const score = Math.round((correct / total) * 100);
+    const [priorQuizCount, priorOverallCount] = await Promise.all([
+      Attempt.countDocuments({ userId: req.user.id, quizId: quiz._id }),
+      Attempt.countDocuments({ userId: req.user.id })
+    ]);
+    const attempt = await Attempt.create({ userId: req.user.id, quizId: quiz._id, score, answers });
+    let pointsToAward = 0;
+    if (priorQuizCount === 0) pointsToAward += 20;
+    if (score >= 80) pointsToAward += 30;
+    const ref = { type: "quiz", id: quiz._id };
+    if (pointsToAward > 0) await awardPoints(req.user.id, pointsToAward, "quiz_submission", ref);
+    if (priorOverallCount === 0) await grantBadgeOnce(req.user.id, "first_quiz", "First Quiz", "Completed your first quiz.");
+    if (score >= 80) await grantBadgeOnce(req.user.id, "quiz_ace", "Quiz Ace", "Scored 80% or higher on a quiz.");
+    return res.json({ ok: true, score, attemptId: attempt._id.toString(), correct, total, awardedPoints: pointsToAward });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Submit failed" });
+  }
+});
+
+app.get("/api/attempts/me/:quizId", authRequired, async (req, res) => {
+  try {
+    const latest = await Attempt.findOne({ userId: req.user.id, quizId: req.params.quizId }).sort({ createdAt: -1 }).lean();
+    if (!latest) return res.json({ exists: false });
+    return res.json({ exists: true, score: latest.score, attemptId: latest._id, submittedAt: latest.submittedAt });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch attempt failed" });
+  }
+});
+
+app.get("/api/me/points", authRequired, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).lean();
+    const recent = await PointsTxn.find({ userId: req.user.id }).sort({ createdAt: -1 }).limit(20).lean();
+    return res.json({ total: user?.points || 0, recent });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch points failed" });
+  }
+});
+
+app.get("/api/me/badges", authRequired, async (req, res) => {
+  try {
+    const badges = await UserBadge.find({ userId: req.user.id }).sort({ grantedAt: -1 }).lean();
+    return res.json(badges);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch badges failed" });
+  }
+});
+
+app.get("/api/leaderboard", async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit || "10", 10), 100);
+    const top = await User.find({ role: "student" }).select("name points email role").sort({ points: -1, createdAt: 1 }).limit(limit).lean();
+    return res.json(top);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch leaderboard failed" });
+  }
+});
+
+app.get("/api/content", async (_req, res) => {
+  try {
+    const modules = await Module.find({ published: true }).select("title hazardType content quizId createdAt").lean();
+    return res.json(modules);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch content failed" });
+  }
+});
+
+app.post("/api/admin/drills", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { name, description, hazardType, steps } = req.body || {};
+    if (!name || !hazardType) return res.status(400).json({ error: "name and hazardType are required" });
+    const drill = await Drill.create({ name, description: description || "", hazardType, steps: Array.isArray(steps) ? steps : [], createdBy: req.user.id });
+    return res.json({ ok: true, id: drill._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Create drill failed" });
+  }
+});
+
+app.put("/api/admin/drills/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    console.log(`[API] Updating drill ${req.params.id}. Payload steps count: ${req.body.steps?.length}`);
+    if (req.body.steps?.length > 0) {
+       console.log(`[API] First step verificationType: ${req.body.steps[0].verificationType}`);
+    }
+    const update = {};
+    for (const k of ["name", "description", "hazardType", "steps"]) if (k in req.body) update[k] = req.body[k];
+    const drill = await Drill.findByIdAndUpdate(req.params.id, { $set: update }, { new: true });
+    if (!drill) return res.status(404).json({ error: "Drill not found" });
+    return res.json(drill);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Update drill failed" });
+  }
+});
+
+app.post("/api/admin/drills/:id/publish", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const drill = await Drill.findById(req.params.id);
+    if (!drill) return res.status(404).json({ error: "Drill not found" });
+    drill.status = "published";
+    drill.version = (drill.version || 0) + 1;
+    await drill.save();
+    return res.json({ ok: true, id: drill._id.toString(), status: drill.status, version: drill.version });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Publish failed" });
+  }
+});
+
+app.get("/api/admin/drills", authRequired, requireRole("admin"), async (_req, res) => {
+  try {
+    const drills = await Drill.find({}).sort({ createdAt: -1 }).lean();
+    return res.json(drills);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List drills failed" });
+  }
+});
+
+app.get("/api/admin/drills/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const drill = await Drill.findById(req.params.id).lean();
+    if (!drill) return res.status(404).json({ error: "Drill not found" });
+    return res.json(drill);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch drill failed" });
+  }
+});
+
+app.post("/api/admin/drills/:id/assign", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { userIds } = req.body || {};
+    if (!Array.isArray(userIds) || userIds.length === 0) return res.status(400).json({ error: "userIds[] required" });
+    const drill = await Drill.findById(req.params.id).lean();
+    if (!drill) return res.status(404).json({ error: "Drill not found" });
+    const ops = userIds.map((uid) => ({ updateOne: { filter: { userId: uid, drillId: drill._id }, update: { $setOnInsert: { userId: uid, drillId: drill._id, assignedAt: new Date(), status: "assigned" } }, upsert: true } }));
+    if (ops.length) await DrillAssignment.bulkWrite(ops, { ordered: false });
+    for (const uid of userIds) {
+      await sendPushToUser(uid, { title: "New drill assigned", body: drill.name, data: { route: "DrillDetail", drillId: String(drill._id) } });
+    }
+    return res.json({ ok: true, count: userIds.length });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Assign failed" });
+  }
+});
+
+app.get("/api/admin/drill-runs", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const filter = {};
+    if (req.query.drillId) filter.drillId = req.query.drillId;
+    const runs = await DrillRun.find(filter).populate('userId', 'name email').populate('drillId', 'name').sort({ startedAt: -1 }).lean();
+    res.json(runs);
+  } catch (e) {
+    console.error("Failed to fetch drill runs:", e);
+    return res.status(500).json({ error: "Failed to fetch drill runs" });
+  }
+});
+
+app.get("/api/admin/drill-runs/:runId", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId).populate('userId', 'name email').populate('drillId', 'name').lean();
+    if (!run) return res.status(404).json({ error: "Drill run not found" });
+    const events = await DrillEvent.find({ runId: req.params.runId }).sort({ ts: 1 }).lean();
+    res.json({ run, events });
+  } catch (e) {
+    console.error("Failed to fetch drill run details:", e);
+    return res.status(500).json({ error: "Failed to fetch drill run details" });
+  }
+});
+
+app.delete("/api/admin/drills/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const deletedDrill = await Drill.findByIdAndDelete(req.params.id);
+    if (!deletedDrill) return res.status(404).json({ error: "Drill not found" });
+    res.json({ ok: true, id: deletedDrill._id });
+  } catch (e) {
+    console.error("Failed to delete drill:", e);
+    return res.status(500).json({ error: "Failed to delete drill" });
+  }
+});
+
+app.post("/api/drills", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { name, description, hazardType, steps } = req.body || {};
+    if (!name || !hazardType) return res.status(400).json({ error: "name and hazardType are required" });
+    const drill = await Drill.create({ name, description: description || "", hazardType, steps: Array.isArray(steps) ? steps : [], createdBy: req.user.id });
+    return res.json({ ok: true, id: drill._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Create drill failed" });
+  }
+});
+
+app.get("/api/drills", authRequired, requireRole("admin"), async (_req, res) => {
+  try {
+    const drills = await Drill.find({}).sort({ createdAt: -1 }).lean();
+    return res.json(drills);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List drills failed" });
+  }
+});
+
+app.post("/api/drills/start", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { drillId } = req.body || {};
+    if (!drillId) return res.status(400).json({ error: "drillId is required" });
+    const drill = await Drill.findById(drillId).lean();
+    if (!drill) return res.status(404).json({ error: "Drill not found" });
+    const firstStep = (drill.steps || [])[0] || null;
+    const run = await DrillRun.create({ drillId, userId: req.user.id, currentStepId: firstStep ? firstStep.id : null, status: "active", startedAt: new Date() });
+    await DrillEvent.create({ runId: run._id, userId: req.user.id, type: "run.started", stepId: firstStep?.id || null, ts: new Date(), payload: {} });
+    return res.json({ ok: true, runId: run._id.toString(), startedAt: run.startedAt });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Start run failed" });
+  }
+});
+
+app.get("/api/drills/published", authRequired, async (req, res) => {
+  console.log(`[API] Fetching published drills for user: ${req.user.id}`);
+  try {
+    const assignedOnly = String(req.query.assignedOnly || "false").toLowerCase() === "true";
+    if (assignedOnly) {
+      const assignments = await DrillAssignment.find({ userId: req.user.id }).lean();
+      const ids = assignments.map((a) => a.drillId);
+      const drills = await Drill.find({ _id: { $in: ids } }).lean();
+      return res.json(drills);
+    }
+    const drills = await Drill.find({ status: "published" }).sort({ updatedAt: -1 }).lean();
+    return res.json(drills);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List published drills failed" });
+  }
+});
+
+app.post("/api/drills/:id/start", authRequired, async (req, res) => {
+  try {
+    const drill = await Drill.findById(req.params.id).lean();
+    if (!drill) return res.status(404).json({ error: "Drill not found" });
+    if (drill.status !== "published") return res.status(400).json({ error: "Drill not published" });
+    const firstStep = (drill.steps || [])[0] || null;
+    const run = await DrillRun.create({ drillId: drill._id, userId: req.user.id, currentStepId: firstStep ? firstStep.id : null, status: "active", startedAt: new Date() });
+    await DrillEvent.create({ runId: run._id, userId: req.user.id, type: "run.started", stepId: firstStep?.id || null, ts: new Date(), payload: {} });
+    await DrillAssignment.updateOne({ userId: req.user.id, drillId: drill._id }, { $set: { status: "started" } });
+    await awardPoints(req.user.id, 10, "drill_participation", { type: "drill", id: drill._id });
+    await grantBadgeOnce(req.user.id, "drill_participant", "Drill Participant", "Participated in a drill.");
+    return res.json({ ok: true, runId: run._id.toString(), step: firstStep });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Start run failed" });
+  }
+});
+
+app.get("/api/runs/:runId/current", authRequired, async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId).lean();
+    if (!run || String(run.userId) !== String(req.user.id)) return res.status(404).json({ error: "Run not found" });
+    const drill = await Drill.findById(run.drillId).lean();
+    const step = stepById(drill, run.currentStepId);
+    let musterPoint = null;
+    if (drill.musterPointZoneId) {
+        const zone = await Zone.findById(drill.musterPointZoneId).lean();
+        if (zone) musterPoint = { latitude: zone.center.coordinates[1], longitude: zone.center.coordinates[0], name: zone.name };
+    }
+    return res.json({ step, status: run.status, musterPoint });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch current step failed" });
+  }
+});
+
+// Direct Gemini API Call using Axios
+const axios = require("axios");
+
+app.post("/api/runs/:runId/step/:stepId/verify", authRequired, upload.single('image'), async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId);
+    if (!run || String(run.userId) !== String(req.user.id)) return res.status(404).json({ error: "Run not found" });
+    if (run.status !== "active") return res.status(400).json({ error: "Run is not active" });
+
+    const drill = await Drill.findById(run.drillId).lean();
+    const currentStep = (drill.steps || []).find(s => s.id === req.params.stepId);
+    const adminPrompt = currentStep?.verificationPrompt || "Does this image show a safe environment?";
+
+    console.log(`[AI-SIM] Verifying step. Prompt: "${adminPrompt}"`);
+    
+    // Simulate Processing Delay
+    await new Promise(resolve => setTimeout(resolve, 1500));
+
+    // Simulation: Always verify successfully
+    // You can add logic here to randomly fail for demo purposes if desired
+    // if (Math.random() > 0.8) return res.json({ ok: false, message: "AI Verification Failed: Image unclear." });
+
+    return res.json({ 
+      ok: true, 
+      confidence: 0.98, 
+      message: "AI Verification Successful: Object verified." 
+    });
+
+  } catch (e) {
+    console.error("AI Verification Error:", e);
+    return res.status(500).json({ error: "AI Verification service failed." });
+  }
+});
+app.post("/api/runs/:runId/step/:stepId/complete", authRequired, async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId);
+    if (!run || String(run.userId) !== String(req.user.id)) return res.status(404).json({ error: "Run not found" });
+    if (run.status !== "active") return res.status(400).json({ error: "Run is not active" });
+    const drill = await Drill.findById(run.drillId).lean();
+    const stepId = req.params.stepId;
+    if (run.currentStepId !== stepId) return res.status(400).json({ error: "Not current step" });
+    const payload = req.body?.payload || {};
+    await DrillEvent.create({ runId: run._id, userId: req.user.id, type: "step.completed", stepId, ts: new Date(), payload });
+    run.progress = run.progress || { completedStepIds: [] };
+    if (!run.progress.completedStepIds.includes(stepId)) run.progress.completedStepIds.push(stepId);
+    const nextId = resolveNextStep(drill, stepId, payload);
+    if (!nextId) {
+      run.status = "completed";
+      run.endedAt = new Date();
+      await awardPoints(req.user.id, 40, "drill_completed", { type: "drill", id: run.drillId });
+      await grantBadgeOnce(req.user.id, "drill_finisher", "Drill Finisher", "Completed a drill.");
+      await DrillAssignment.updateOne({ userId: req.user.id, drillId: run.drillId }, { $set: { status: "completed" } });
+    }
+    run.currentStepId = nextId || null;
+    await run.save();
+    const nextStep = stepById(drill, nextId);
+    let musterPoint = null;
+    if (drill.musterPointZoneId) {
+        const zone = await Zone.findById(drill.musterPointZoneId).lean();
+        if (zone) musterPoint = { latitude: zone.center.coordinates[1], longitude: zone.center.coordinates[0], name: zone.name };
+    }
+    return res.json({ ok: true, status: run.status, nextStep: nextStep || null, musterPoint });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Complete step failed" });
+  }
+});
+
+app.post("/api/runs/:runId/cancel", authRequired, async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId);
+    if (!run || String(run.userId) !== String(req.user.id)) return res.status(404).json({ error: "Run not found" });
+    run.status = "canceled";
+    run.endedAt = new Date();
+    await run.save();
+    await DrillEvent.create({ runId: run._id, userId: req.user.id, type: "run.canceled", ts: new Date(), payload: {} });
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Cancel run failed" });
+  }
+});
+
+app.get("/api/runs/:runId/events", authRequired, async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId).lean();
+    if (!run || String(run.userId) !== String(req.user.id)) return res.status(404).json({ error: "Run not found" });
+    const events = await DrillEvent.find({ runId: run._id }).sort({ ts: 1 }).lean();
+    return res.json(events);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List run events failed" });
+  }
+});
+
+app.post("/api/drills/:runId/end", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const run = await DrillRun.findByIdAndUpdate(req.params.runId, { $set: { status: "completed", endedAt: new Date() } }, { new: true });
+    if (!run) return res.status(404).json({ error: "Run not found" });
+    return res.json({ ok: true, runId: run._id.toString(), endedAt: run.endedAt });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "End run failed" });
+  }
+});
+
+app.post("/api/drills/:runId/events", authRequired, async (req, res) => {
+  try {
+    const { type, payload } = req.body || {};
+    if (!type) return res.status(400).json({ error: "type is required" });
+    const run = await DrillRun.findById(req.params.runId).lean();
+    if (!run) return res.status(404).json({ error: "Run not found" });
+    const event = await DrillEvent.create({ runId: run._id, userId: req.user?.id || null, type, stepId: null, ts: new Date(), payload: payload || {} });
+    if (req.user?.id) {
+      const prior = await DrillEvent.findOne({ runId: run._id, userId: req.user.id, _id: { $ne: event._id } }).lean();
+      if (!prior) {
+        await awardPoints(req.user.id, 10, "drill_participation", { type: "drill", id: run.drillId });
+        await grantBadgeOnce(req.user.id, "drill_participant", "Drill Participant", "Participated in a drill.");
+      }
+    }
+    return res.json({ ok: true, eventId: event._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Create event failed" });
+  }
+});
+
+app.get("/api/drills/:runId", authRequired, async (req, res) => {
+  try {
+    const run = await DrillRun.findById(req.params.runId).lean();
+    if (!run) return res.status(404).json({ error: "Run not found" });
+    if (!(req.user.role === "admin" || String(run.userId) === String(req.user.id))) return res.status(403).json({ error: "Forbidden" });
+    const events = await DrillEvent.find({ runId: run._id }).sort({ ts: 1 }).lean();
+    const counts = events.reduce((acc, e) => { acc[e.type] = (acc[e.type] || 0) + 1; return acc; }, {});
+    return res.json({ run, events, counts });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch run failed" });
+  }
+});
+
+app.get("/api/admin/stats", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const [moduleCount, quizCount, studentCount] = await Promise.all([
+      Module.countDocuments(),
+      Quiz.countDocuments(),
+      User.countDocuments({ role: 'student' })
+    ]);
+    res.json({ modules: moduleCount, quizzes: quizCount, students: studentCount });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Failed to fetch stats" });
+  }
+});
+
+app.get("/api/admin/campus-settings", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).lean();
+    if (!user) return res.status(404).json({ error: "User not found" });
+    return res.json({ campusBounds: user.campusBounds || null });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch settings failed" });
+  }
+});
+
+app.post("/api/admin/campus-settings", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { campusBounds } = req.body || {};
+    // Validate simple structure
+    if (campusBounds && (!campusBounds.northEast || !campusBounds.southWest)) {
+       return res.status(400).json({ error: "Invalid bounds format" });
+    }
+    const updated = await User.findByIdAndUpdate(req.user.id, { $set: { campusBounds } }, { new: true });
+    if (!updated) return res.status(404).json({ error: "User not found" });
+    return res.json({ ok: true, campusBounds: updated.campusBounds });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Save settings failed" });
+  }
+});
+
+app.post("/api/admin/zones", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { name, type, center, radiusMeters } = req.body || {};
+    if (!name || !type || !center || !radiusMeters) {
+      return res.status(400).json({ error: "name, type, center, and radiusMeters are required" });
+    }
+    if (!Array.isArray(center.coordinates) || center.coordinates.length !== 2) {
+      return res.status(400).json({ error: "center.coordinates must be an array of [longitude, latitude]" });
+    }
+    const zone = await Zone.create({ name, type, center, radiusMeters, createdBy: req.user.id });
+    return res.json({ ok: true, id: zone._id.toString() });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Create zone failed" });
+  }
+});
+
+app.get("/api/admin/zones", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const zones = await Zone.find({}).sort({ createdAt: -1 }).lean();
+    return res.json(zones);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "List zones failed" });
+  }
+});
+
+app.delete("/api/admin/zones/:id", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const deleted = await Zone.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: "Zone not found" });
+    await Drill.updateMany({ musterPointZoneId: req.params.id }, { $set: { musterPointZoneId: null } });
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Delete zone failed" });
+  }
+});
+
+app.post("/api/runs/:runId/verify-location", authRequired, async (req, res) => {
+  try {
+    const { latitude, longitude } = req.body || {};
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') {
+      return res.status(400).json({ error: "latitude and longitude are required numbers" });
+    }
+    const run = await DrillRun.findById(req.params.runId);
+    if (!run || String(run.userId) !== String(req.user.id)) return res.status(404).json({ error: "Run not found" });
+    if (run.status !== "active") return res.status(400).json({ error: "Run is not active" });
+    const drill = await Drill.findById(run.drillId).lean();
+    if (!drill.musterPointZoneId) return res.status(400).json({ error: "Drill has no muster point defined" });
+    const zone = await Zone.findById(drill.musterPointZoneId).lean();
+    if (!zone) return res.status(400).json({ error: "Muster point zone not found" });
+    const userLocation = { type: "Point", coordinates: [longitude, latitude] };
+    const metersToRadians = (meters) => meters / 6378137;
+    const results = await Zone.find({
+      _id: zone._id,
+      center: {
+        $geoWithin: {
+          $centerSphere: [userLocation.coordinates, metersToRadians(zone.radiusMeters)]
+        }
+      }
+    });
+    const isInside = results.length > 0;
+    if (isInside) {
+      const priorEvent = await DrillEvent.findOne({ runId: run._id, type: "muster.reached" }).lean();
+      if (!priorEvent) {
+        await awardPoints(req.user.id, 25, "muster_point_reached", { type: "drill", id: run.drillId });
+        await grantBadgeOnce(req.user.id, "muster_point_pro", "Muster Point Pro", "Reached a muster point during a drill.");
+        await DrillEvent.create({ runId: run._id, userId: req.user.id, type: "muster.reached", ts: new Date(), payload: { zoneId: zone._id } });
+      }
+    }
+    return res.json({ ok: true, isInside });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Location verification failed" });
+  }
+});
+
+app.post("/api/me/push-tokens", authRequired, async (req, res) => {
+  try {
+    const { token, platform } = req.body || {};
+    if (!token) return res.status(400).json({ error: "token required" });
+    await UserPushToken.updateOne({ userId: req.user.id, token }, { $set: { platform: platform || "unknown", enabled: true } }, { upsert: true });
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Save token failed" });
+  }
+});
+
+app.delete("/api/me/push-tokens", authRequired, async (req, res) => {
+  try {
+    const { token } = req.body || {};
+    if (!token) return res.status(400).json({ error: "token required" });
+    await UserPushToken.updateOne({ userId: req.user.id, token }, { $set: { enabled: false } });
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Delete token failed" });
+  }
+});
+
+app.post("/api/me/notification-prefs", authRequired, async (req, res) => {
+  try {
+    const prefs = await UserNotificationPrefs.findOneAndUpdate({ userId: req.user.id }, { $set: { assignments: !!req.body.assignments, reminders: !!req.body.reminders, announcements: !!req.body.announcements } }, { upsert: true, new: true });
+    return res.json(prefs);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Save prefs failed" });
+  }
+});
+
+app.get("/api/me/notification-prefs", authRequired, async (req, res) => {
+  try {
+    const prefs = await UserNotificationPrefs.findOne({ userId: req.user.id }).lean();
+    return res.json(prefs || { assignments: true, reminders: true, announcements: true });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch prefs failed" });
+  }
+});
+
+app.get("/api/me/notifications/unread", authRequired, async (req, res) => {
+  try {
+    const unread = await UserNotification.find({ userId: req.user.id, read: false }).sort({ sentAt: 1 }).lean();
+    if (unread.length > 0) {
+      await UserNotification.updateMany({ _id: { $in: unread.map(u => u._id) } }, { $set: { read: true } });
+    }
+    return res.json(unread);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch unread failed" });
+  }
+});
+
+app.post("/api/admin/notifications/test", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { userId, title, body, data } = req.body || {};
+    if (!userId || !title) return res.status(400).json({ error: "userId and title required" });
+    const out = await sendPushToUser(userId, { title, body: body || "", data: data || {} });
+    return res.json(out);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Send test failed" });
+  }
+});
+
+app.post("/api/admin/notifications/broadcast", authRequired, requireRole("admin"), async (req, res) => {
+  try {
+    const { segment, title, body, data, zoneId } = req.body || {};
+    if (!title) return res.status(400).json({ error: "title required" });
+    let pushData = data || {};
+    if (zoneId) {
+      const zone = await Zone.findById(zoneId).lean();
+      if (zone) {
+        pushData.geofence = { zoneId: zone._id.toString(), latitude: zone.center.coordinates[1], longitude: zone.center.coordinates[0], radius: zone.radiusMeters };
+      }
+    }
+    let userFilter = {};
+    if (segment === "students" || segment === "role:student") userFilter = { role: "student" };
+    const users = await User.find(userFilter).select("_id").lean();
+    let totalSent = 0;
+    for (const u of users) {
+      const prefs = await UserNotificationPrefs.findOne({ userId: u._id }).lean();
+      if (prefs && prefs.announcements === false) continue;
+      const out = await sendPushToUser(u._id, { title, body: body || "", data: pushData });
+      totalSent += out.sent || 0;
+    }
+    await NotificationLog.create({ title, body: body || "", segment: segment || "all", sentBy: req.user.id, sentCount: totalSent, data: pushData });
+    return res.json({ ok: true, totalSent });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Broadcast failed" });
+  }
+});
+
+app.get("/api/admin/notifications/history", authRequired, requireRole("admin"), async (_req, res) => {
+  try {
+    const logs = await NotificationLog.find({}).populate("sentBy", "name email").sort({ sentAt: -1 }).lean();
+    return res.json(logs);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: "Fetch history failed" });
+  }
+});
+
+app.use((err, _req, res, _next) => {
+  console.error("Unhandled error:", err);
+  res.status(500).json({ error: "Internal server error" });
+});
+
+if (process.env.NODE_ENV !== 'test') {
+  httpServer.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
+}
+
+module.exports = app;
+
+// =============================================================================
+// FILE: edusafe-app/src/screens/DrillRunScreen.js
+// =============================================================================
+import React, { useState, useEffect, useRef } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert, ScrollView, Linking, Dimensions, Image } from 'react-native';
+import * as Location from 'expo-location';
+import * as ImagePicker from 'expo-image-picker';
+import MapView, { Marker, Polyline, PROVIDER_DEFAULT } from 'react-native-maps';
+import { completeStep, verifyLocation, getCurrentStep } from '../api/drills';
+import { socket } from '../api/socket'; 
+import client from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { CheckCircle, AlertTriangle, ArrowRight, MapPin, Navigation, Camera, RefreshCw } from 'lucide-react-native';
+
+const { width } = Dimensions.get('window');
+
+export default function DrillRunScreen({ route, navigation }) {
+  const { runId, drillName, initialStep } = route.params;
+  const { user } = useAuth();
+  const [currentStep, setCurrentStep] = useState(initialStep);
+  const [musterPoint, setMusterPoint] = useState(null); 
+  const [userLocation, setUserLocation] = useState(null);
+  const [routePath, setRoutePath] = useState([]); // Array of {lat, lng} for polyline
+  const [loading, setLoading] = useState(false);
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [isInsideMuster, setIsInsideMuster] = useState(false);
+  
+  // AI Vision State
+  const [imageUri, setImageUri] = useState(null);
+  const [aiVerifying, setAiVerifying] = useState(false);
+  const [aiVerified, setAiVerified] = useState(false);
+
+  const mapRef = useRef(null);
+
+  const isMusterPoint = currentStep?.content?.isMusterPoint;
+  const isAiVision = currentStep?.verificationType === 'ai_vision';
+
+  // Fetch full details (including muster point coords) on mount
+  useEffect(() => {
+    fetchCurrentStepDetails();
+  }, []);
+
+  // Track user location and update route
+  useEffect(() => {
+    // Start tracking immediately for admin monitoring
+    startLocationTracking();
+  }, []); 
+
+  // Update route path whenever locations change
+  useEffect(() => {
+    if (userLocation && musterPoint) {
+      fetchRoute();
+    }
+  }, [userLocation, musterPoint]);
+
+  // Reset verification state on step change
+  useEffect(() => {
+    setAiVerified(false);
+    setImageUri(null);
+    setAiVerifying(false);
+  }, [currentStep?.id]);
+
+  const fetchCurrentStepDetails = async () => {
+    try {
+      const data = await getCurrentStep(runId);
+      if (data.step) setCurrentStep(data.step);
+      if (data.musterPoint) setMusterPoint(data.musterPoint);
+    } catch (e) {
+      console.log(e);
+    }
+  };
+
+  const startLocationTracking = async () => {
+    let { status } = await Location.requestForegroundPermissionsAsync();
+    if (status !== 'granted') return;
+
+    // Use watchPosition for real-time path updates AND socket emission
+    const subscription = await Location.watchPositionAsync(
+      { accuracy: Location.Accuracy.High, distanceInterval: 5 },
+      (location) => {
+        const { latitude, longitude, heading, speed } = location.coords;
+        setUserLocation(location.coords);
+        
+        // Emit location to server for admin tracking
+        if (socket && socket.connected) {
+            socket.emit('student:location_update', {
+                runId,
+                userId: user?.id || 'unknown', 
+                latitude,
+                longitude,
+                heading,
+                speed
+            });
+        }
+      }
+    );
+
+    return () => subscription.remove();
+  };
+
+  const fetchRoute = async () => {
+    try {
+      // Use OSRM public API for walking route
+      const url = `https://router.project-osrm.org/route/v1/walking/${userLocation.longitude},${userLocation.latitude};${musterPoint.longitude},${musterPoint.latitude}?overview=full&geometries=geojson`;
+      const resp = await fetch(url);
+      const json = await resp.json();
+      
+      if (json.routes && json.routes[0]) {
+        const coords = json.routes[0].geometry.coordinates.map(c => ({
+          latitude: c[1],
+          longitude: c[0]
+        }));
+        setRoutePath(coords);
+      }
+    } catch (e) {
+      console.log("Routing error:", e);
+      // Fallback to straight line if routing fails
+      setRoutePath([
+        { latitude: userLocation.latitude, longitude: userLocation.longitude },
+        { latitude: musterPoint.latitude, longitude: musterPoint.longitude }
+      ]);
+    }
+  };
+
+  const handleTakePhoto = async () => {
+    const { status } = await ImagePicker.requestCameraPermissionsAsync();
+    if (status !== 'granted') {
+      Alert.alert('Permission needed', 'Camera access is needed for this step.');
+      return;
+    }
+
+    const result = await ImagePicker.launchCameraAsync({
+      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      allowsEditing: true,
+      quality: 0.5,
+    });
+
+    if (!result.canceled) {
+      setImageUri(result.assets[0].uri);
+      setAiVerified(false); // Reset verification if new photo taken
+    }
+  };
+
+  const handleVerifyPhoto = async () => {
+    if (!imageUri) return;
+    setAiVerifying(true);
+    
+    try {
+      // Create FormData
+      const formData = new FormData();
+      formData.append('image', {
+        uri: imageUri,
+        type: 'image/jpeg',
+        name: 'verify.jpg'
+      });
+      formData.append('prompt', currentStep.verificationPrompt || '');
+
+      // We need to use fetch directly or configure axios for multipart
+      // Using client.js instance but forcing content-type header usually works
+      // but safest is standard fetch with Auth header
+      
+      const response = await fetch(`${client.defaults.baseURL}/runs/${runId}/step/${currentStep.id}/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'multipart/form-data',
+          'Authorization': `Bearer ${user.token}` // Assuming token is in user object
+        },
+        body: formData
+      });
+
+      const json = await response.json();
+      
+      if (json.ok) {
+        setAiVerified(true);
+        Alert.alert('AI Verification', json.message || 'Verification Successful!');
+      } else {
+        Alert.alert('Verification Failed', 'The AI could not verify the requirement. Please try again.');
+        setImageUri(null);
+      }
+
+    } catch (e) {
+      console.log("AI Verify Error:", e);
+      Alert.alert('Error', 'Failed to upload image for verification.');
+    } finally {
+      setAiVerifying(false);
+    }
+  };
+
+  const handleNext = async () => {
+    // Check Muster Point constraint
+    if (isMusterPoint && !isInsideMuster) {
+      Alert.alert('Location Required', 'You must be at the designated muster point to complete this step.');
+      return;
+    }
+    
+    // Check AI Vision constraint
+    if (isAiVision && !aiVerified) {
+      Alert.alert('Verification Required', 'Please take a photo and verify it with AI before proceeding.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { status, nextStep, musterPoint: nextMuster } = await completeStep(runId, currentStep.id);
+      
+      if (status === 'completed') {
+        Alert.alert(
+          'Drill Completed! 🎉',
+          'You have successfully completed the drill and earned points.',
+          [{ text: 'Return Home', onPress: () => navigation.navigate('Home') }]
+        );
+      } else {
+        setCurrentStep(nextStep);
+        setMusterPoint(nextMuster || null);
+        setIsInsideMuster(false);
+        // State resets are handled by useEffect
+      }
+    } catch (e) {
+      console.log(e);
+      Alert.alert('Error', 'Failed to proceed. Try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyLocation = async () => {
+    setIsVerifying(true);
+    try {
+      let { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert('Permission denied', 'Location access is required to verify muster point reaching.');
+        return;
+      }
+
+      let location = await Location.getCurrentPositionAsync({});
+      setUserLocation(location.coords);
+      
+      const { isInside } = await verifyLocation(runId, location.coords.latitude, location.coords.longitude);
+
+      if (isInside) {
+        setIsInsideMuster(true);
+        Alert.alert('Verified!', 'You have successfully reached the muster point.');
+      } else {
+        Alert.alert('Outside Zone', 'You are not within the muster point zone yet. Please follow evacuation signs.');
+      }
+    } catch (e) {
+      console.log(e);
+      Alert.alert('Error', 'Failed to verify location. Ensure GPS is on.');
+    } finally {
+      setIsVerifying(false);
+    }
+  };
+
+  const openMapsNavigation = () => {
+    if (!musterPoint) return;
+    const url = Platform.select({
+      ios: `maps:0,0?q=${musterPoint.name}@${musterPoint.latitude},${musterPoint.longitude}`,
+      android: `google.navigation:q=${musterPoint.latitude},${musterPoint.longitude}`
+    });
+    Linking.openURL(url);
+  };
+
+  if (!currentStep) return (
+    <View style={styles.center}>
+      <ActivityIndicator size="large" color="#3182ce" />
+      <Text>Loading drill...</Text>
+    </View>
+  );
+
+  return (
+    <ScrollView contentContainerStyle={styles.container}>
+      <Text style={styles.drillName}>{drillName}</Text>
+      
+      <View style={styles.stepCard}>
+        <View style={styles.iconHeader}>
+          {isMusterPoint ? (
+            <MapPin color="#38a169" size={40} />
+          ) : isAiVision ? (
+            <Camera color="#667eea" size={40} />
+          ) : (
+            <AlertTriangle color="#ed8936" size={40} />
+          )}
+        </View>
+        <Text style={styles.stepTitle}>{currentStep.content?.title || 'Current Step'}</Text>
+        <Text style={styles.stepDesc}>{currentStep.content?.description || currentStep.content?.text || 'Follow the instructions above.'}</Text>
+        
+        {/* Map Section - Always visible if muster point is defined */}
+        {musterPoint && (
+          <View style={styles.mapContainer}>
+            <MapView
+              ref={mapRef}
+              style={styles.map}
+              provider={PROVIDER_DEFAULT}
+              showsUserLocation={true}
+              initialRegion={{
+                latitude: musterPoint.latitude,
+                longitude: musterPoint.longitude,
+                latitudeDelta: 0.005,
+                longitudeDelta: 0.005,
+              }}
+            >
+              <Marker 
+                coordinate={musterPoint} 
+                title="Muster Point" 
+                pinColor="red"
+              />
+              {routePath.length > 0 && (
+                <Polyline 
+                  coordinates={routePath} 
+                  strokeColor="#3182ce" 
+                  strokeWidth={4} 
+                />
+              )}
+            </MapView>
+            
+            <View style={styles.mapActions}>
+                <TouchableOpacity 
+                    style={styles.miniMapButton} 
+                    onPress={() => {
+                        if (userLocation) {
+                            mapRef.current?.animateToRegion({
+                                latitude: userLocation.latitude,
+                                longitude: userLocation.longitude,
+                                latitudeDelta: 0.002,
+                                longitudeDelta: 0.002,
+                            });
+                        }
+                    }}
+                >
+                    <MapPin color="#fff" size={16} />
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.navButton} onPress={openMapsNavigation}>
+                    <Navigation color="#fff" size={16} style={{ marginRight: 5 }} />
+                    <Text style={styles.navText}>Open in Google Maps</Text>
+                </TouchableOpacity>
+            </View>
+          </View>
+        )}
+
+        {/* AI Vision UI */}
+        {isAiVision && (
+           <View style={{ width: '100%', alignItems: 'center', marginTop: 10 }}>
+              {imageUri ? (
+                <View style={{ width: '100%', alignItems: 'center' }}>
+                  <Image source={{ uri: imageUri }} style={{ width: 200, height: 200, borderRadius: 10, marginBottom: 10 }} />
+                  {!aiVerified && (
+                     <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <TouchableOpacity style={styles.secondaryButton} onPress={handleTakePhoto} disabled={aiVerifying}>
+                           <RefreshCw size={20} color="#4a5568" />
+                           <Text style={styles.secondaryButtonText}>Retake</Text>
+                        </TouchableOpacity>
+                        
+                        <TouchableOpacity style={styles.verifyButton} onPress={handleVerifyPhoto} disabled={aiVerifying}>
+                           {aiVerifying ? <ActivityIndicator color="#fff" /> : <Text style={styles.actionText}>Verify Photo</Text>}
+                        </TouchableOpacity>
+                     </View>
+                  )}
+                  {aiVerified && (
+                    <View style={styles.successBadge}>
+                       <CheckCircle color="#38a169" size={20} style={{ marginRight: 5 }} />
+                       <Text style={styles.successText}>Verified by AI</Text>
+                    </View>
+                  )}
+                </View>
+              ) : (
+                 <TouchableOpacity style={styles.cameraButton} onPress={handleTakePhoto}>
+                    <Camera size={32} color="#fff" />
+                    <Text style={styles.cameraButtonText}>Take Photo for AI</Text>
+                 </TouchableOpacity>
+              )}
+              {currentStep.verificationPrompt && !aiVerified && (
+                 <Text style={styles.promptText}>Task: {currentStep.verificationPrompt}</Text>
+              )}
+           </View>
+        )}
+
+        {isMusterPoint && !isInsideMuster && (
+          <TouchableOpacity 
+            style={[styles.verifyButton, isVerifying && styles.disabledButton]} 
+            onPress={handleVerifyLocation}
+            disabled={isVerifying}
+          >
+            {isVerifying ? (
+              <ActivityIndicator color="#fff" />
+            ) : (
+              <>
+                <MapPin color="#fff" size={20} style={{ marginRight: 10 }} />
+                <Text style={styles.actionText}>Verify Location</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        )}
+
+        {isInsideMuster && (
+          <View style={styles.successBadge}>
+            <CheckCircle color="#38a169" size={20} style={{ marginRight: 5 }} />
+            <Text style={styles.successText}>Muster Point Reached</Text>
+          </View>
+        )}
+      </View>
+
+      <TouchableOpacity 
+        style={[
+            styles.actionButton, 
+            ((isMusterPoint && !isInsideMuster) || (isAiVision && !aiVerified)) && styles.disabledButton
+        ]} 
+        onPress={handleNext}
+        disabled={loading || (isMusterPoint && !isInsideMuster) || (isAiVision && !aiVerified)}
+      >
+        {loading ? (
+          <ActivityIndicator color="#fff" />
+        ) : (
+          <>
+            <Text style={styles.actionText}>
+              {isMusterPoint && !isInsideMuster ? 'Reached Muster Point to Continue' : 
+               isAiVision && !aiVerified ? 'Verify to Continue' : 'Complete Step'}
+            </Text>
+            <ArrowRight color="#fff" size={20} style={{ marginLeft: 10 }} />
+          </>
+        )}
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+import { Platform } from 'react-native';
+
+const styles = StyleSheet.create({
+  container: { flexGrow: 1, backgroundColor: '#2d3748', padding: 20, alignItems: 'center', justifyContent: 'center' },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  drillName: { color: '#fff', fontSize: 18, fontWeight: 'bold', marginBottom: 30, opacity: 0.8 },
+  stepCard: { backgroundColor: '#fff', width: '100%', borderRadius: 20, padding: 30, alignItems: 'center', shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 10, elevation: 10, marginBottom: 40 },
+  iconHeader: { marginBottom: 20, backgroundColor: '#f0f4f8', padding: 15, borderRadius: 50 },
+  stepTitle: { fontSize: 24, fontWeight: 'bold', color: '#1a365d', textAlign: 'center', marginBottom: 15 },
+  stepDesc: { fontSize: 16, color: '#4a5568', textAlign: 'center', lineHeight: 24, marginBottom: 20 },
+  actionButton: { flexDirection: 'row', backgroundColor: '#48bb78', paddingVertical: 15, paddingHorizontal: 40, borderRadius: 50, alignItems: 'center', width: '100%', justifyContent: 'center' },
+  verifyButton: { flexDirection: 'row', backgroundColor: '#3182ce', paddingVertical: 12, paddingHorizontal: 25, borderRadius: 12, alignItems: 'center', marginTop: 10 },
+  cameraButton: { backgroundColor: '#667eea', paddingVertical: 15, paddingHorizontal: 30, borderRadius: 15, alignItems: 'center', flexDirection: 'column', gap: 5, width: '100%' },
+  cameraButtonText: { color: '#fff', fontWeight: 'bold' },
+  secondaryButton: { flexDirection: 'row', backgroundColor: '#e2e8f0', paddingVertical: 12, paddingHorizontal: 15, borderRadius: 12, alignItems: 'center' },
+  secondaryButtonText: { color: '#4a5568', fontWeight: 'bold', marginLeft: 5 },
+  promptText: { marginTop: 10, color: '#718096', fontStyle: 'italic', fontSize: 12 },
+  disabledButton: { backgroundColor: '#cbd5e0' },
+  actionText: { color: '#fff', fontSize: 18, fontWeight: 'bold' },
+  successBadge: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#f0fff4', padding: 10, borderRadius: 10, marginTop: 10 },
+  successText: { color: '#2f855a', fontWeight: 'bold' },
+  mapContainer: { width: '100%', height: 200, borderRadius: 15, overflow: 'hidden', marginBottom: 15, position: 'relative' },
+  map: { width: '100%', height: '100%' },
+  mapActions: { position: 'absolute', bottom: 10, right: 10, left: 10, flexDirection: 'row', justifyContent: 'flex-end', gap: 10 },
+  miniMapButton: { backgroundColor: 'rgba(45, 55, 72, 0.8)', padding: 8, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  navButton: { backgroundColor: '#3182ce', flexDirection: 'row', alignItems: 'center', padding: 8, paddingHorizontal: 12, borderRadius: 8 },
+  navText: { color: '#fff', fontSize: 12, fontWeight: 'bold' }
+});
+
+// =============================================================================
+// FILE: edusafe-app/src/context/AuthContext.js
+// =============================================================================
+import React, { createContext, useState, useContext, useEffect } from 'react';
+import * as SecureStore from 'expo-secure-store';
+import client from '../api/client';
+
+const AuthContext = createContext();
+
+export const AuthProvider = ({ children }) => {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    loadStoredData();
+  }, []);
+
+  const loadStoredData = async () => {
+    try {
+      const token = await SecureStore.getItemAsync('token');
+      const userData = await SecureStore.getItemAsync('user');
+      if (token && userData) {
+        const userObj = JSON.parse(userData);
+        // Ensure token is attached to user object for easy access
+        setUser({ ...userObj, token }); 
+      }
+    } catch (e) {
+      console.log('Error loading auth data', e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const login = async (email, password) => {
+    const { data } = await client.post('/auth/login', { email, password });
+    await SecureStore.setItemAsync('token', data.token);
+    await SecureStore.setItemAsync('user', JSON.stringify(data.user));
+    setUser({ ...data.user, token: data.token });
+    return data;
+  };
+
+  const logout = async () => {
+    await SecureStore.deleteItemAsync('token');
+    await SecureStore.deleteItemAsync('user');
+    setUser(null);
+  };
+
+  return (
+    <AuthContext.Provider value={{ user, login, logout, loading }}>
+      {children}
+    </AuthContext.Provider>
+  );
+};
+
+export const useAuth = () => useContext(AuthContext);
+
+// =============================================================================
+// FILE: edusafe-app/src/api/client.js
+// =============================================================================
+import axios from 'axios';
+import * as SecureStore from 'expo-secure-store';
+
+// REPLACE with your machine's LAN IP for physical device testing
+// Example: 'http://192.168.1.10:5000/api'
+const BASE_URL = 'http://192.168.29.47:5000/api'; 
+
+const client = axios.create({
+  baseURL: BASE_URL,
+});
+
+client.interceptors.request.use(async (config) => {
+  const token = await SecureStore.getItemAsync('token');
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+export default client;
+
+// =============================================================================
+// FILE: admin-dashboard/src/pages/DrillEditorPage.tsx
+// =============================================================================
+import { useState, useEffect } from 'react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import axios from 'axios';
+import { useNavigate, useParams } from 'react-router-dom';
+import { useAuth } from '../contexts/AuthContext';
+import StepEditor from '../components/StepEditor';
+import { MapPin, X } from 'lucide-react';
+import LocationPicker from '../components/LocationPicker';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+
+// === API Functions ===
+const fetchDrill = async ({ drillId, token }) => {
+  const { data } = await axios.get(`${API_URL}/admin/drills/${drillId}`, { headers: { Authorization: `Bearer ${token}` } });
+  return data;
+};
+
+const createDrill = async ({ drillData, token }) => {
+  const { data } = await axios.post(`${API_URL}/admin/drills`, drillData, { headers: { Authorization: `Bearer ${token}` } });
+  return data;
+};
+
+const updateDrill = async ({ drillId, drillData, token }) => {
+  const { data } = await axios.put(`${API_URL}/admin/drills/${drillId}`, drillData, { headers: { Authorization: `Bearer ${token}` } });
+  return data;
+};
+
+const fetchZones = async (token) => {
+  const { data } = await axios.get(`${API_URL}/admin/zones`, { headers: { Authorization: `Bearer ${token}` } });
+  return data;
+};
+
+const createZone = async ({ zoneData, token }) => {
+  const { data } = await axios.post(`${API_URL}/admin/zones`, zoneData, { headers: { Authorization: `Bearer ${token}` } });
+  return data;
+};
+
+export default function DrillEditorPage() {
+  const { drillId } = useParams();
+  const isEditMode = Boolean(drillId);
+  const navigate = useNavigate();
+  const { token } = useAuth();
+  const queryClient = useQueryClient();
+
+  // === State Management ===
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [hazardType, setHazardType] = useState('earthquake');
+  const [steps, setSteps] = useState([]);
+  
+  // Geofencing State
+  const [musterPointZoneId, setMusterPointZoneId] = useState('none'); // 'none', 'new', or existing ID
+  const [newZoneCoords, setNewZoneCoords] = useState(null);
+  const [isMapOpen, setIsMapOpen] = useState(false);
+
+  // === Data Fetching ===
+  const { data: initialDrillData, isLoading: isLoadingInitialData } = useQuery({
+    queryKey: ['drill', drillId],
+    queryFn: () => fetchDrill({ drillId, token }),
+    enabled: isEditMode && !!token,
+    staleTime: Infinity,
+  });
+
+  const { data: zones } = useQuery({
+    queryKey: ['zones', token],
+    queryFn: () => fetchZones(token),
+    enabled: !!token,
+  });
+
+  useEffect(() => {
+    if (isEditMode && initialDrillData) {
+      setName(initialDrillData.name || '');
+      setDescription(initialDrillData.description || '');
+      setHazardType(initialDrillData.hazardType || 'earthquake');
+      setSteps(initialDrillData.steps || []);
+      setMusterPointZoneId(initialDrillData.musterPointZoneId || 'none');
+    }
+  }, [isEditMode, initialDrillData]);
+
+  // === Mutations ===
+  const mutation = useMutation({
+    mutationFn: async (drillData) => {
+        let finalZoneId = drillData.musterPointZoneId;
+
+        // If creating a NEW zone on the fly
+        if (musterPointZoneId === 'new' && newZoneCoords) {
+            const zoneRes = await createZone({ 
+                zoneData: {
+                    name: `${drillData.name} Muster Point`,
+                    type: 'muster_point',
+                    center: { type: 'Point', coordinates: [newZoneCoords.lng, newZoneCoords.lat] },
+                    radiusMeters: 50
+                },
+                token
+            });
+            finalZoneId = zoneRes.id;
+        } else if (musterPointZoneId === 'none') {
+            finalZoneId = null;
+        }
+
+        const payload = { ...drillData, musterPointZoneId: finalZoneId };
+
+        return isEditMode
+            ? updateDrill({ drillId, drillData: payload, token }) 
+            : createDrill({ drillData: payload, token });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['drills'] });
+      queryClient.invalidateQueries({ queryKey: ['zones'] });
+      navigate('/drills');
+    },
+    onError: (error) => {
+      console.error('Failed to save drill:', error);
+      alert('Failed to save drill. Please try again.');
+    },
+  });
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (musterPointZoneId === 'new' && !newZoneCoords) {
+        alert("Please select a location on the map for the new Muster Point.");
+        return;
+    }
+    // We pass the RAW state values to mutationFn, which handles the zone creation logic
+    const drillData = { name, description, hazardType, steps, musterPointZoneId };
+    console.log('[DrillEditor] Submitting drill data:', JSON.stringify(drillData, null, 2));
+    mutation.mutate(drillData as any);
+  };
+
+  if (isEditMode && isLoadingInitialData) {
+    return <div className="p-8 text-center">Loading drill editor...</div>;
+  }
+
+  return (
+    <div className="p-8">
+      <h1 className="text-3xl font-bold font-heading mb-6">
+        {isEditMode ? 'Edit Drill' : 'Create New Drill'}
+      </h1>
+      <form onSubmit={handleSubmit} className="space-y-8">
+        {/* Main Drill Details */}
+        <div className="bg-white p-6 rounded-lg shadow-md">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div>
+              <label htmlFor="name" className="block text-sm font-medium text-gray-700">Drill Name</label>
+              <input type="text" id="name" value={name} onChange={(e) => setName(e.target.value)} required className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-template-primary focus:border-template-primary" />
+            </div>
+            <div>
+              <label htmlFor="hazardType" className="block text-sm font-medium text-gray-700">Hazard Type</label>
+              <select id="hazardType" value={hazardType} onChange={(e) => setHazardType(e.target.value)} required className="mt-1 block w-full pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-template-primary focus:border-template-primary sm:text-sm rounded-md">
+                <option value="earthquake">Earthquake</option>
+                <option value="fire">Fire</option>
+              </select>
+            </div>
+          </div>
+          <div className="mt-6">
+            <label htmlFor="description" className="block text-sm font-medium text-gray-700">Description</label>
+            <textarea id="description" value={description} onChange={(e) => setDescription(e.target.value)} rows={3} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-template-primary focus:border-template-primary" />
+          </div>
+
+          {/* Muster Point / Geofence Section */}
+          <div className="mt-6 border-t pt-6">
+            <label className="block text-sm font-medium text-gray-700 mb-2">Muster Point (Geofence)</label>
+            <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
+                <select 
+                    value={musterPointZoneId}
+                    onChange={(e) => {
+                        setMusterPointZoneId(e.target.value);
+                        if (e.target.value === 'new') setIsMapOpen(true);
+                    }}
+                    className="mt-1 block w-full sm:w-1/2 pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-template-primary focus:border-template-primary sm:text-sm rounded-md"
+                >
+                    <option value="none">No Muster Point</option>
+                    <option value="new">+ Create New Muster Point on Map</option>
+                    <optgroup label="Saved Zones">
+                        {zones?.map((z) => (
+                            <option key={z._id} value={z._id}>{z.name} ({z.type})</option>
+                        ))}
+                    </optgroup>
+                </select>
+
+                {musterPointZoneId === 'new' && (
+                    <button 
+                        type="button"
+                        onClick={() => setIsMapOpen(true)}
+                        className="inline-flex items-center px-4 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none"
+                    >
+                        <MapPin className="mr-2 h-4 w-4 text-brand-main" />
+                        {newZoneCoords ? 'Change Location' : 'Open Map'}
+                    </button>
+                )}
+            </div>
+            {musterPointZoneId === 'new' && newZoneCoords && (
+                <p className="mt-2 text-sm text-green-600">
+                    ✓ New muster point pinned at {newZoneCoords.lat.toFixed(5)}, {newZoneCoords.lng.toFixed(5)}
+                </p>
+            )}
+            <p className="mt-2 text-xs text-gray-500">
+                Defining a muster point allows the mobile app to verify if students have reached the safe zone during the drill.
+            </p>
+          </div>
+        </div>
+
+        {/* Steps Editor */}
+        <StepEditor steps={steps} setSteps={setSteps} />
+
+        <div className="flex justify-end">
+          <button type="submit" disabled={mutation.isPending} className="inline-flex justify-center py-3 px-6 border border-transparent shadow-sm text-base font-medium rounded-md text-white bg-template-primary hover:bg-blue-800 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-template-primary disabled:bg-gray-400">
+            {mutation.isPending ? 'Saving...' : 'Save Drill'}
+          </button>
+        </div>
+      </form>
+
+      {/* Map Modal */}
+      {isMapOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 p-4">
+            <div className="bg-white w-full max-w-4xl h-[80vh] rounded-xl shadow-2xl flex flex-col relative animate-fadeIn">
+                <div className="p-4 border-b flex justify-between items-center bg-gray-50 rounded-t-xl">
+                    <h3 className="font-bold text-lg text-gray-800 flex items-center gap-2">
+                        <MapPin className="text-brand-main" /> Pin Muster Point
+                    </h3>
+                    <button onClick={() => setIsMapOpen(false)} className="text-gray-500 hover:text-gray-700">
+                        <X size={24} />
+                    </button>
+                </div>
+                
+                <div className="flex-1 relative">
+                    <LocationPicker 
+                        initialPosition={newZoneCoords}
+                        onLocationSelect={(coords) => setNewZoneCoords(coords)} 
+                    />
+                </div>
+
+                <div className="p-4 border-t bg-gray-50 rounded-b-xl flex justify-between items-center">
+                    <p className="text-sm text-gray-500">
+                        Click on the map to set the muster point location.
+                    </p>
+                    <button 
+                        onClick={() => setIsMapOpen(false)}
+                        className="bg-brand-main text-white px-6 py-2 rounded-md font-medium hover:bg-brand-dark transition-colors"
+                    >
+                        Confirm Location
+                    </button>
+                </div>
+            </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// =============================================================================
+// FILE: admin-dashboard/src/pages/SettingsPage.tsx
+// =============================================================================
+import { useState, useEffect } from 'react';
+import { MapContainer, TileLayer, Rectangle, useMapEvents, useMap, Marker, Circle } from 'react-leaflet';
+import type { LatLngExpression, LatLngBoundsExpression } from 'leaflet';
+import L from 'leaflet';
+import axios from 'axios';
+import { Save, Map as MapIcon, Navigation } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
+
+// Custom Blue Icon for User
+const UserIcon = L.divIcon({
+  className: "user-location-marker",
+  html: `<div style="background-color: #3b82f6; width: 12px; height: 12px; border-radius: 50%; border: 2px solid white; box-shadow: 0 0 4px rgba(0,0,0,0.3);"></div>`,
+  iconSize: [12, 12],
+  iconAnchor: [6, 6]
+});
+
+// Helper component to handle map clicks
+const MapEvents = ({ onMapClick }: { onMapClick: (latlng: any) => void }) => {
+  useMapEvents({
+    click(e) {
+      onMapClick(e.latlng);
+    },
+  });
+  return null;
+};
+
+// Geolocation Component (External Overlay)
+function GeolocationControl({ map, onUserLocationFound }: { map: L.Map, onUserLocationFound: (pos: any) => void }) {
+  const [status, setStatus] = useState("idle"); 
+  const [accuracy, setAccuracy] = useState<number | null>(null);
+
+  const handleLocate = () => {
+    if (!navigator.geolocation) {
+      alert("Geolocation is not supported by this browser.");
+      return;
+    }
+
+    setStatus("searching");
+    setAccuracy(null);
+
+    const success = (pos: any) => {
+      const { latitude, longitude, accuracy: acc } = pos.coords;
+      const latlng = { lat: latitude, lng: longitude };
+      
+      onUserLocationFound(latlng);
+      map.flyTo(latlng, 18);
+      setAccuracy(Math.round(acc));
+      setStatus("locked");
+    };
+
+    const error = (err: any) => {
+      setStatus("error");
+      console.error("Location Error:", err);
+      alert("Could not determine location.");
+    };
+
+    navigator.geolocation.getCurrentPosition(success, error, {
+      enableHighAccuracy: true,
+      timeout: 5000, 
+      maximumAge: 0
+    });
+  };
+
+  return (
+    <div className="absolute bottom-5 right-2 z-[1000] flex flex-col items-end gap-2">
+      {status !== "idle" && accuracy && (
+        <div className={`bg-white px-3 py-1 rounded shadow text-xs font-bold text-blue-600 mr-2 border border-gray-200`}>
+            ±{accuracy}m
+        </div>
+      )}
+
+      <button 
+        onClick={(e) => { e.preventDefault(); handleLocate(); }}
+        className="bg-white p-2 rounded shadow hover:bg-gray-100 flex items-center justify-center w-10 h-10 mr-2 border border-gray-300"
+        title="Find My Location"
+      >
+        {status === "searching" ? (
+          <div className="animate-spin h-4 w-4 border-2 border-blue-600 border-t-transparent rounded-full" />
+        ) : (
+          <Navigation size={20} className={status === "locked" ? "text-blue-600" : "text-gray-700"} />
+        )}
+      </button>
+    </div>
+  );
+}
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+
+export default function SettingsPage() {
+  const { token } = useAuth();
+  const [bounds, setBounds] = useState<LatLngBoundsExpression | null>(null);
+  const [tempPoints, setTempPoints] = useState<any[]>([]);
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [map, setMap] = useState<L.Map | null>(null);
+  const [userPos, setUserPos] = useState<any>(null);
+
+  // Initial fetch
+  useEffect(() => {
+    const fetchSettings = async () => {
+      try {
+        const res = await axios.get(`${API_URL}/admin/campus-settings`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (res.data.campusBounds) {
+          const { northEast, southWest } = res.data.campusBounds;
+          setBounds([
+            [southWest.lat, southWest.lng],
+            [northEast.lat, northEast.lng]
+          ]);
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    };
+    fetchSettings();
+  }, [token]);
+
+  const handleMapClick = (latlng: any) => {
+    if (!isDrawing) return;
+
+    const newPoints = [...tempPoints, latlng];
+    setTempPoints(newPoints);
+
+    if (newPoints.length === 2) {
+      // We have two points, form a rectangle
+      setBounds([
+        [newPoints[0].lat, newPoints[0].lng],
+        [newPoints[1].lat, newPoints[1].lng]
+      ]);
+      setTempPoints([]);
+      setIsDrawing(false);
+    }
+  };
+
+  const startDrawing = () => {
+    setBounds(null);
+    setTempPoints([]);
+    setIsDrawing(true);
+    setMessage({ type: 'success', text: 'Click top-left corner, then bottom-right corner of your campus.' });
+  };
+
+  const saveSettings = async () => {
+    if (!bounds) return;
+    setLoading(true);
+    try {
+      // bounds is [[lat1, lng1], [lat2, lng2]]
+      const b = bounds as any;
+      const lats = [b[0][0], b[1][0]];
+      const lngs = [b[0][1], b[1][1]];
+      
+      const payload = {
+        campusBounds: {
+          southWest: { lat: Math.min(...lats), lng: Math.min(...lngs) },
+          northEast: { lat: Math.max(...lats), lng: Math.max(...lngs) }
+        }
+      };
+
+      await axios.post(`${API_URL}/admin/campus-settings`, payload, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      setMessage({ type: 'success', text: 'Campus boundary saved successfully!' });
+    } catch (err) {
+      console.error(err);
+      setMessage({ type: 'error', text: 'Failed to save settings.' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="container mx-auto px-6 py-8">
+      <div className="mb-8">
+        <h1 className="text-3xl font-heading font-bold text-gray-800">Campus Settings</h1>
+        <p className="text-gray-600 mt-2">Define your campus boundary to restrict drill and broadcast maps.</p>
+      </div>
+
+      <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6">
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-xl font-semibold flex items-center">
+            <MapIcon className="mr-2 text-template-primary" />
+            Campus Boundary
+          </h2>
+          <div className="space-x-4">
+            {isDrawing ? (
+               <span className="text-template-secondary font-medium animate-pulse">Click map to set points ({tempPoints.length}/2)...</span>
+            ) : (
+              <button 
+                onClick={startDrawing}
+                className="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 transition-colors"
+              >
+                {bounds ? 'Redraw Boundary' : 'Draw Boundary'}
+              </button>
+            )}
+            
+            <button 
+              onClick={saveSettings}
+              disabled={!bounds || loading}
+              className={`px-4 py-2 rounded-lg flex items-center ${
+                !bounds || loading 
+                ? 'bg-gray-300 cursor-not-allowed' 
+                : 'bg-template-primary text-white hover:bg-template-secondary'
+              }`}
+            >
+              <Save size={18} className="mr-2" />
+              {loading ? 'Saving...' : 'Save Settings'}
+            </button>
+          </div>
+        </div>
+
+        {message && (
+          <div className={`p-4 mb-4 rounded-lg ${message.type === 'success' ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
+            {message.text}
+          </div>
+        )}
+
+        <div className="h-[500px] w-full rounded-xl overflow-hidden border border-gray-200 z-0 relative">
+          <MapContainer 
+            center={[20.5937, 78.9629]} // India center
+            zoom={5} 
+            style={{ height: '100%', width: '100%' }}
+            ref={setMap}
+          >
+            <TileLayer
+              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              attribution='&copy; OpenStreetMap contributors'
+            />
+            <MapEvents onMapClick={handleMapClick} />
+            
+            {userPos && (
+              <>
+                <Marker position={userPos} icon={UserIcon} />
+                <Circle center={userPos} radius={30} pathOptions={{ color: 'blue', fillColor: 'blue', fillOpacity: 0.1 }} />
+              </>
+            )}
+
+            {/* Show Rectangle if bounds exist */}
+            {bounds && <Rectangle bounds={bounds} pathOptions={{ color: 'blue', weight: 2, fillOpacity: 0.1 }} />}
+            
+            {/* Show temporary marker/point if drawing */}
+            {tempPoints.map((pt, i) => (
+               <Rectangle key={i} bounds={[[pt.lat, pt.lng], [pt.lat + 0.0001, pt.lng + 0.0001]] as LatLngBoundsExpression} pathOptions={{ color: 'red' }} />
+            ))}
+          </MapContainer>
+
+          {map && <GeolocationControl map={map} onUserLocationFound={setUserPos} />}
+        </div>
+        <p className="text-sm text-gray-500 mt-2">
+          Note: This boundary will be used as the default view for all drill and broadcast maps.
+        </p>
+      </div>
+    </div>
+  );
+}

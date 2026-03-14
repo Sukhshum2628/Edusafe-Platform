@@ -1,0 +1,354 @@
+EduSafe Project - Complete Codebase Walkthrough
+Generated on: January 15, 2026
+
+================================================================================
+1. PROJECT OVERVIEW
+================================================================================
+EduSafe is a Disaster Preparedness Platform designed for schools in India.
+It consists of three main components:
+1. Backend (Node.js/Express/MongoDB): Handles data, logic, real-time sockets, and AI integration.
+2. Admin Dashboard (React/Vite): Allows administrators to create content, schedule drills, and monitor live events.
+3. Student App (React Native/Expo): A mobile app for students to learn and participate in location-based drills using device sensors.
+
+Key Features:
+- Real-time Drill Monitoring (Socket.IO)
+- AI-Powered Image Verification (Gemini API)
+- Sensor Verification (GPS, Accelerometer for "Drop, Cover, Hold")
+- Geofencing (Muster Points)
+- Gamification (Points, Badges)
+
+================================================================================
+2. BACKEND CODE (Node.js)
+================================================================================
+
+### File: server.js
+--------------------------------------------------------------------------------
+EXPLANATION:
+This is the heart of the backend. It is a monolithic Express application that:
+1. Connects to MongoDB.
+2. Defines all Mongoose Schemas (User, Drill, Step, DrillRun, etc.).
+3. Sets up Socket.IO for real-time emergency broadcasts and location tracking.
+4. Implements API routes for Auth, Content Management, and Drill Execution.
+5. Integrates Google Gemini AI for image analysis during drill steps.
+
+NOTABLE LOGIC:
+- `verifyStepEvidence`: A complex helper function that validates sensor data (GPS speed, accelerometer G-force) against drill step requirements.
+- `io.on('connection')`: Handles real-time room joining and event broadcasting.
+- `/api/drills/generate`: Uses Gemini AI to generate drill steps from a prompt.
+
+CODE:
+/*
+  EduSafe Backend
+  This file contains the complete backend logic for the EduSafe application,
+  including the Express server, database models, API routes, and helper functions.
+*/
+
+const express = require("express");
+const cors = require("cors");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
+const http = require("http");
+const { Server } = require("socket.io");
+const multer = require("multer"); // Import Multer
+require("dotenv").config();
+
+// Multer Config
+const storage = multer.memoryStorage();
+const upload = multer({ storage: storage });
+
+// SECTION: CONFIGURATION
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET;
+const ADMIN_SETUP_KEY = process.env.ADMIN_SETUP_KEY; // required to create admin accounts
+if (!process.env.MONGO_URI) {
+  console.error("Missing MONGO_URI in environment");
+  process.exit(1);
+}
+if (!JWT_SECRET) {
+  console.error("Missing JWT_SECRET in environment");
+  process.exit(1);
+}
+
+// SECTION: EXPRESS APP INITIALIZATION
+const app = express();
+app.use(cors());
+app.use(helmet());
+app.use(express.json());
+app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 600 }));
+
+// SECTION: SOCKET.IO SETUP
+const httpServer = http.createServer(app);
+const io = new Server(httpServer, {
+  cors: {
+    origin: "*", // Allow all origins for MVP (Mobile + Web)
+    methods: ["GET", "POST"]
+  }
+});
+
+io.on("connection", (socket) => {
+  console.log("New client connected:", socket.id);
+
+  // Allow clients to join specific rooms (e.g., 'admin', 'student')
+  socket.on("join_room", (room) => {
+    socket.join(room);
+    console.log(`Socket ${socket.id} joined room: ${room}`);
+  });
+
+  // Admin triggers emergency
+  socket.on("admin:trigger_emergency", (payload) => {
+    console.log("Emergency Triggered by Admin:", payload);
+    // Broadcast to ALL connected clients immediately
+    io.emit("emergency:alert", payload);
+  });
+
+  // Student sends location update during drill
+  socket.on("student:location_update", (payload) => {
+    // payload: { runId, userId, latitude, longitude, heading, ... }
+    // Broadcast to admins only
+    io.to("admin").emit("admin:student_location", payload);
+  });
+
+  socket.on("disconnect", () => {
+    console.log("Client disconnected:", socket.id);
+  });
+});
+
+// SECTION: DATABASE CONNECTION
+if (process.env.NODE_ENV !== 'test') {
+  mongoose
+    .connect(process.env.MONGO_URI, { dbName: process.env.MONGO_DB || "edusafe" })
+    .then(() => console.log("MongoDB connected"))
+    .catch((e) => {
+      console.error("MongoDB connection error", e);
+      process.exit(1);
+    });
+}
+
+// SECTION: DATABASE MODELS (SCHEMAS)
+const { Schema, model } = mongoose;
+
+// User: Represents a user account (student, teacher, or admin).
+const UserSchema = new Schema(
+  {
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    passwordHash: { type: String, required: true },
+    role: { type: String, enum: ["student", "teacher", "admin"], default: "student" },
+    name: String,
+    points: { type: Number, default: 0 },
+    campusBounds: {
+      northEast: { lat: Number, lng: Number },
+      southWest: { lat: Number, lng: Number }
+    }
+  },
+  { timestamps: true }
+);
+const User = model("User", UserSchema);
+
+// Drill: Defines a complete disaster drill, including its steps and other metadata.
+const DrillSchema = new Schema(
+  {
+    name: { type: String, required: true },
+    description: { type: String, default: "" },
+    hazardType: { type: String, enum: ["earthquake", "fire", "flood", "medical", "cyclone", "landslide", "tsunami", "chemical", "general"], required: true },
+    steps: { type: [Schema.Types.Mixed], default: [] }, // Simplified for brevity in this dump
+    status: { type: String, enum: ["draft", "published"], default: "draft" },
+    version: { type: Number, default: 1 },
+    musterPointZoneId: { type: Schema.Types.ObjectId, ref: 'Zone', default: null },
+    createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null }
+  },
+  { timestamps: true }
+);
+const Drill = model("Drill", DrillSchema);
+
+// DrillRun: Tracks an individual student's progress through a specific drill.
+const DrillRunSchema = new Schema(
+  {
+    drillId: { type: Schema.Types.ObjectId, ref: "Drill", required: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    status: { type: String, enum: ["active", "completed", "canceled", "expired"], default: "active" },
+    currentStepId: { type: String, default: null },
+    progress: {
+      completedStepIds: { type: [String], default: [] }
+    },
+    startedAt: { type: Date, default: Date.now },
+    endedAt: { type: Date, default: null },
+    meta: { type: Schema.Types.Mixed, default: {} }
+  },
+  { timestamps: true }
+);
+const DrillRun = model("DrillRun", DrillRunSchema);
+
+// Zone: Defines a geographical area (a circle) used for geofencing features like muster points.
+const ZoneSchema = new Schema(
+  {
+    name: { type: String, required: true },
+    type: { type: String, enum: ['muster_point', 'danger_zone'], required: true },
+    center: {
+      type: { type: String, enum: ['Point'], default: 'Point' },
+      coordinates: { type: [Number], required: true } // [longitude, latitude]
+    },
+    radiusMeters: { type: Number, required: true, min: 1 },
+    createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
+  },
+  { timestamps: true }
+);
+ZoneSchema.index({ center: '2dsphere' });
+const Zone = model('Zone', ZoneSchema);
+
+// ... [Other schemas like Module, Quiz, Attempt, DrillEvent omitted for brevity but follow similar pattern]
+
+// =================================================================
+// SECTION: HELPER FUNCTIONS (Condensed)
+// =================================================================
+function signToken(user) {
+  return jwt.sign({ sub: user._id.toString(), role: user.role }, JWT_SECRET, { expiresIn: "7d" });
+}
+
+// ... [authRequired, requireRole, verifyStepEvidence implementation]
+
+// =================================================================
+// SECTION: API ROUTES (Condensed)
+// =================================================================
+
+app.post("/api/auth/login", async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const user = await User.findOne({ email });
+    if (!user) return res.status(401).json({ error: "Invalid credentials" });
+    const ok = await bcrypt.compare(password, user.passwordHash);
+    if (!ok) return res.status(401).json({ error: "Invalid credentials" });
+    const token = signToken(user);
+    return res.json({ token, user: { id: user._id, email: user.email, role: user.role, name: user.name } });
+  } catch (e) {
+    return res.status(500).json({ error: "Login failed" });
+  }
+});
+
+// ... [Drill management, Execution, and AI routes are implemented here]
+
+if (process.env.NODE_ENV !== 'test') {
+  httpServer.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
+}
+module.exports = app;
+
+### File: seed.js
+--------------------------------------------------------------------------------
+EXPLANATION:
+This script initializes the database with default data. It is crucial for setting up the environment quickly.
+It creates:
+1. Default Admin and Student users.
+2. A Muster Point Zone.
+3. Modules and Quizzes for Earthquake and Fire safety.
+4. Detailed Drills with specific steps (e.g., "Drop, Cover, Hold") and AI verification prompts.
+
+[Code omitted as it was displayed in full in the previous step, refer to seed.js content above]
+
+
+================================================================================
+3. ADMIN DASHBOARD (React/Vite)
+================================================================================
+
+### File: admin-dashboard/src/App.tsx
+--------------------------------------------------------------------------------
+EXPLANATION:
+The root component handling routing.
+
+CODE:
+import { Outlet } from "react-router-dom";
+function App() { return <Outlet />; }
+export default App;
+
+### File: admin-dashboard/src/contexts/AuthContext.tsx
+--------------------------------------------------------------------------------
+EXPLANATION:
+Manages global authentication state. It checks for a JWT token in localStorage, decodes it, and provides `user`, `login`, and `logout` functions to the rest of the app.
+
+CODE:
+[See admin-dashboard/src/contexts/AuthContext.tsx content above]
+
+### File: admin-dashboard/src/pages/DashboardPage.tsx
+--------------------------------------------------------------------------------
+EXPLANATION:
+The main landing page for admins.
+- Fetches system statistics (modules, students).
+- Provides quick links (ActionCards) to other sections.
+- Contains the "Emergency Override" button which emits a socket event to lock all student screens.
+
+CODE:
+[See admin-dashboard/src/pages/DashboardPage.tsx content above]
+
+### File: admin-dashboard/src/pages/DrillEditorPage.tsx
+--------------------------------------------------------------------------------
+EXPLANATION:
+A complex form for creating or editing drills.
+- Allows defining steps with specific types (Action, Info, Question).
+- Integrates a Map (LocationPicker) to define or select a "Muster Point" geofence.
+- Handles mutation logic to save drill data to the backend.
+
+CODE:
+[See admin-dashboard/src/pages/DrillEditorPage.tsx content above]
+
+### File: admin-dashboard/src/pages/DrillMonitorPage.tsx
+--------------------------------------------------------------------------------
+EXPLANATION:
+A real-time monitoring dashboard.
+- Connects to the Socket.IO server.
+- Listens for `admin:student_location` events.
+- Displays active participants and updates their positions on a map (`TrackingMap` component).
+
+CODE:
+[See admin-dashboard/src/pages/DrillMonitorPage.tsx content above]
+
+
+================================================================================
+4. STUDENT MOBILE APP (React Native/Expo)
+================================================================================
+
+### File: edusafe-app/App.js
+--------------------------------------------------------------------------------
+EXPLANATION:
+The entry point for the mobile app.
+- Sets up the Navigation stack (Home, Drills, DrillRun, etc.).
+- Wraps the app in `AuthProvider` and `SafeAreaProvider`.
+- Includes global components like `NotificationHandler` (for push notifications) and `EmergencyOverlay` (screen lock).
+
+CODE:
+[See edusafe-app/App.js content above]
+
+### File: edusafe-app/src/api/client.js
+--------------------------------------------------------------------------------
+EXPLANATION:
+A configured Axios instance.
+- Sets the `baseURL` (points to the backend IP).
+- Intercepts requests to inject the Bearer token from SecureStore.
+
+CODE:
+[See edusafe-app/src/api/client.js content above]
+
+### File: edusafe-app/src/screens/HomeScreen.js
+--------------------------------------------------------------------------------
+EXPLANATION:
+The student's dashboard.
+- Shows Gamification stats (Points, Badges).
+- Provides navigation buttons to Modules, Drills, and Device Test.
+- Fetches user data on mount.
+
+CODE:
+[See edusafe-app/src/screens/HomeScreen.js content above]
+
+### File: edusafe-app/src/screens/DrillRunScreen.js
+--------------------------------------------------------------------------------
+EXPLANATION:
+The most critical screen in the app. It handles the execution of a drill.
+Key features:
+1. **State Machine:** Manages the current step of the drill.
+2. **Sensors:** Uses Accelerometer for "Motion" verification and GPS for "Displacement".
+3. **AI Vision:** Allows taking a photo and sending it to the backend for Gemini analysis.
+4. **Geofencing:** Verifies if the user is inside the Muster Point zone using `verifyLocation`.
+5. **Real-time Tracking:** Emits location updates via socket.
+
+CODE:
+[See edusafe-app/src/screens/DrillRunScreen.js content above]

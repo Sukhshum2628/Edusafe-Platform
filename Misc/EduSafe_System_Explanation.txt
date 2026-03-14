@@ -1,0 +1,122 @@
+EduSafe System Explanation & Code Logic Analysis
+Target Audience: AI Report Generator (Gemini 3) / Technical Reviewer
+
+================================================================================
+1. SYSTEM ARCHITECTURE & DESIGN PATTERNS
+================================================================================
+The EduSafe platform follows a classic **Client-Server Architecture** with a **Real-Time Event Event-Driven** overlay.
+
+- **Backend (The Brain):** A monolithic Node.js/Express server. It acts as the single source of truth. It handles data persistence (MongoDB), business logic (verification, gamification), and real-time communication (Socket.IO).
+- **Database (The Memory):** MongoDB (NoSQL). Chosen for its flexibility with nested documents, which is essential for storing dynamic Drill scenarios that have varying numbers of steps and verification types.
+- **Admin Dashboard (The Control Center):** A React Single Page Application (SPA). It communicates with the backend via REST APIs for management and WebSocket for live monitoring.
+- **Student App (The Edge Node):** A React Native mobile app. It runs the "Drill Engine"—a local state machine that guides students through safety procedures while collecting sensor data (GPS, Accelerometer, Camera) to prove compliance.
+
+================================================================================
+2. BACKEND LOGIC (server.js)
+================================================================================
+
+A. Data Modeling (Mongoose Schemas)
+-----------------------------------
+1.  **User**: Standard RBAC (Role-Based Access Control). The `role` field ('student' vs 'admin') determines access to routes via the `requireRole` middleware.
+2.  **Drill**: The blueprint for a simulation.
+    -   Key Field: `steps` (Array). Each step has a `type` ('action', 'info') and a `verificationType` ('manual', 'ai_vision', 'motion', 'displacement'). This "polymorphic" structure allows drills to be highly customizable.
+    -   Key Field: `musterPointZoneId`. Links to a `Zone` document for geofencing.
+3.  **DrillRun**: Represents an *instance* of a user taking a drill.
+    -   It tracks `currentStepId` to maintain state. If the app crashes, the backend knows exactly where the student left off.
+    -   It links `userId` and `drillId`, acting as the join table for results.
+4.  **DrillEvent**: An **Immutable Audit Log**.
+    -   Every single action (starting a run, viewing a step, completing a step, failing verification) is logged here as a separate document.
+    -   Purpose: Analytics and Post-Drill Forensics. We can replay a drill by looking at the sequence of events.
+
+B. The "Sensor Verification" Logic (`verifyStepEvidence`)
+---------------------------------------------------------
+This is the core validation engine. When a student tries to complete a step, they send a `payload` containing their sensor data. The server verifies it *before* allowing them to proceed.
+-   **Motion Verification (Drop, Cover, Hold):**
+    -   Logic: The server receives `maxGForce` from the client.
+    -   Check: `if (maxGForce < threshold) fail()`.
+    -   Why: Ensures the student actually dropped to the ground (impact) or ran (sustained motion).
+-   **Displacement Verification (Evacuation):**
+    -   Logic: Receives `distanceTraveled`.
+    -   Check: `if (distanceTraveled < minDistance) fail()`.
+    -   Why: Ensures the student physically moved away from the hazard.
+-   **Anti-Cheat:** The server checks the time difference between `step.viewed` and `step.completed` events. If a student tries to complete a 60-second "Hold On" step in 5 seconds, the server rejects it with `Reason: "Action in progress. Hold for X more seconds."`
+
+C. AI Vision Integration (`/api/runs/:runId/step/:stepId/verify`)
+-----------------------------------------------------------------
+This route acts as a bridge between the student's camera and Google's Gemini 2.5 Flash model.
+1.  **Input:** Image file (Multipart form data) + Step Context.
+2.  **Prompt Engineering:** The server dynamically constructs a prompt based on the Drill Step.
+    -   *Example:* If the step is "Find a Fire Extinguisher", the prompt becomes: "ROLE: Safety Auditor. Question: Is a fire extinguisher clearly visible? Output JSON: { verification: boolean, confidence: number }".
+3.  **Processing:** The image and prompt are sent to Gemini.
+4.  **Decision:** The server parses the JSON response. If `verification === true` AND `confidence > 0.85`, it returns success. Otherwise, it returns the AI's rejection reason to the student.
+
+D. Real-Time Socket Layer
+-------------------------
+-   **Namespaces/Rooms:**
+    -   `socket.join('admin')`: Admins join this room to receive global updates.
+    -   `socket.join('student')`: Students join to listen for broadcasts.
+-   **Events:**
+    -   `admin:trigger_emergency`: Sent by Admin -> Server -> Broadcast to ALL Clients. Triggers the Red Overlay on phones.
+    -   `student:location_update`: Sent by Student -> Server -> Forwarded to 'admin' room. Allows the admin map to update live.
+
+================================================================================
+3. STUDENT APP LOGIC (React Native)
+================================================================================
+
+A. The Drill Engine (`DrillRunScreen.js`)
+-----------------------------------------
+This component is a **Client-Side State Machine**.
+1.  **Initialization:** Fetches the full Drill object. Sets `currentStep` to the first step.
+2.  **Step Rendering:** Based on `currentStep.type` (Info vs Action) and `verificationType`, it renders different UI (Text, Camera Button, or "Verify Location" button).
+3.  **Sensor Subscription:**
+    -   If `verificationType === 'motion'`, it subscribes to `Accelerometer`. It continuously updates a local `maxGForce` state variable.
+    -   If `verificationType === 'displacement'`, it calculates distance using the Haversine formula between `stepStartLocation` and `currentLocation`.
+4.  **Completion Handshake:**
+    -   User clicks "Complete Step".
+    -   App bundles the gathered sensor data (`maxGForce`, `distance`).
+    -   App POSTs to `/api/runs/.../complete`.
+    -   **Blocking:** The app *waits* for the server's response. If the server says "Failed (G-force too low)", the app shows an alert and stays on the same step. The user *cannot* skip ahead.
+    -   Success: The server returns the `nextStep` object. The app updates state, rendering the new screen.
+
+B. Geofencing & Location (`Location` API)
+-----------------------------------------
+-   **Tracking:** Uses `Location.watchPositionAsync` for high-frequency updates (every 5 meters).
+-   **Muster Point Check:**
+    -   When the Drill has a `musterPointZoneId`, the app downloads the zone coordinates.
+    -   The app calculates the distance to the zone center.
+    -   Visual Feedback: It renders a `MapView` with the user's location, the target Muster Point, and a polyline (path) connecting them.
+
+C. Emergency Overlay (`EmergencyOverlay.js`)
+--------------------------------------------
+-   This component sits at the root of the app hierarchy (`App.js`), physically above all other screens.
+-   It listens to the socket event `emergency:alert`.
+-   When triggered, it sets `visible = true`. Because it has `zIndex: 999` and `StyleSheet.absoluteFill`, it completely blocks the UI, turning the screen red and vibrating the phone, forcing the student to pay attention.
+
+================================================================================
+4. ADMIN DASHBOARD LOGIC (React)
+================================================================================
+
+A. Drill Editor (`DrillEditorPage.tsx`)
+---------------------------------------
+-   Handles the complexity of creating structured data.
+-   It manages a form state that mirrors the Mongoose Drill Schema.
+-   **Location Picker:** Integrates a map component that allows the admin to click on a map to extract `lat/lng` coordinates, which are then bundled into the Drill object as the `Muster Point`.
+
+B. Live Monitor (`DrillMonitorPage.tsx`)
+----------------------------------------
+-   **Data Merging:**
+    1.  Fetches the static list of participants via REST API (`/api/admin/drill-runs`).
+    2.  Listens for dynamic location updates via Socket (`admin:student_location`).
+-   **Rendering:** It maintains a local state object `studentLocations = { userId: { lat, lng } }`.
+-   When the map renders, it iterates over this object to place markers. This hybrid approach (REST for initial state, Sockets for updates) is efficient and robust.
+
+================================================================================
+5. SUMMARY OF INNOVATION
+================================================================================
+The key technical innovation is the **"Trust but Verify"** loop:
+1.  **Trust:** We instruct students on what to do.
+2.  **Verify (AI):** We use Computer Vision to ensure they have the right equipment.
+3.  **Verify (Physics):** We use raw sensor data (physics) to ensure they performed the physical movements.
+4.  **Verify (Location):** We use GPS to ensure they reached the safe zone.
+
+This moves disaster drills from "Passive Attendance" to "Active, Verified Participation."

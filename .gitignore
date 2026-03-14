@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+admin-dashboard/node_modules/
+edusafe-app/node_modules/
+
+# Env & Secrets
+.env
+*.json
+!package.json
+!tsconfig.json
+!package-lock.json
+!app.json
+!eas.json
+serviceAccountKey.json
+
+# Build & Cache
+admin-dashboard/dist/
+edusafe-app/.expo/
+edusafe-app/web-build/
+edusafe-app/android/build/
+edusafe-app/ios/build/
+debug_output.txt
+test_output.txt
+users_debug.txt
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+
+# Editor
+.vscode/
+.DS_Store
+.antigravityignore
